@@ -1,6 +1,6 @@
 [package]
 name = "diafano"
-description = "Makes the Windows taskbar clear, blurred or acrylic."
+description = "Makes the Windows taskbar see-through, with a tint."
 version.workspace = true
 edition.workspace = true
 

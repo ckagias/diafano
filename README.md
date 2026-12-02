@@ -4,8 +4,8 @@ A faster, lighter take on TranslucentTB, written in Rust. *Diafano* is Greek for
 
 ## First version
 
-- Make the Windows taskbar clear, blurred or acrylic, with a tint colour.
-- A tray icon to switch between the looks and to quit.
+- Make the Windows taskbar see-through, with a tint colour.
+- A tray icon to pick the tint and to quit.
 - Put the taskbar back as it was on exit, and also if Diafano crashes.
 
 ## What we already know (from the Limani project)
@@ -22,11 +22,12 @@ A faster, lighter take on TranslucentTB, written in Rust. *Diafano* is Greek for
 
 Diafano has two parts:
 
-- **`diafano.exe`** (`app/`) is the tray icon. It sets the taskbar's accent (clear, blur or
-  acrylic, with a tint) through `SetWindowCompositionAttribute`, and keeps it in place.
+- **`diafano.exe`** (`app/`) is the tray icon. It makes the taskbar see-through with a tint,
+  through `SetWindowCompositionAttribute`, and re-applies it to keep it in place. (Blur was
+  dropped: on build 26300 the accent's blur and acrylic draw solid black.)
 - **`diafano_tap.dll`** (`tap/`) is loaded into `explorer.exe` with `InitializeXamlDiagnosticsEx`.
   It sets the opacity of the `BackgroundFill` and `BackgroundStroke` rectangles inside
-  `Taskbar.TaskbarFrame` to 0, so the accent shows through. It waits on the `diafano.exe`
+  `Taskbar.TaskbarFrame` to 0, so the tint shows through. It waits on the `diafano.exe`
   process, and when that process ends (quit, crash or killed) it puts the background back.
 
 Explorer keeps a loaded DLL locked until it restarts, so `diafano.exe` copies the DLL to

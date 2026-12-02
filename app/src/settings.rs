@@ -3,35 +3,7 @@
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Look {
-    Clear,
-    Blur,
-    Acrylic,
-}
-
-impl Look {
-    pub const ALL: [Look; 3] = [Look::Clear, Look::Blur, Look::Acrylic];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Look::Clear => "clear",
-            Look::Blur => "blur",
-            Look::Acrylic => "acrylic",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Look::Clear => "Clear",
-            Look::Blur => "Blur",
-            Look::Acrylic => "Acrylic",
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Settings {
-    pub look: Look,
     /// 0xRRGGBB
     pub tint: u32,
     /// How strong the tint is, 0 to 100.
@@ -40,18 +12,14 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { look: Look::Clear, tint: 0x000000, strength: 0 }
+        Settings { tint: 0x000000, strength: 0 }
     }
 }
 
 impl Settings {
     /// The tint as the accent policy wants it: 0xAABBGGRR.
     pub fn gradient_color(&self) -> u32 {
-        let mut alpha = (self.strength.min(100) as u32 * 255 + 50) / 100;
-        // Acrylic with no alpha at all is drawn as if there were no accent.
-        if self.look == Look::Acrylic {
-            alpha = alpha.max(1);
-        }
+        let alpha = (self.strength.min(100) as u32 * 255 + 50) / 100;
         let (r, g, b) = ((self.tint >> 16) & 0xff, (self.tint >> 8) & 0xff, self.tint & 0xff);
         alpha << 24 | b << 16 | g << 8 | r
     }
@@ -65,11 +33,6 @@ impl Settings {
             let Some((key, value)) = line.split_once('=') else { continue };
             let value = value.trim();
             match key.trim() {
-                "look" => {
-                    if let Some(look) = Look::ALL.into_iter().find(|l| l.name() == value) {
-                        settings.look = look;
-                    }
-                }
                 "tint" => {
                     if let Ok(tint) = u32::from_str_radix(value.trim_start_matches('#'), 16) {
                         settings.tint = tint & 0xffffff;
@@ -92,8 +55,7 @@ impl Settings {
             let _ = std::fs::create_dir_all(dir);
         }
         let text = format!(
-            "look={}\ntint=#{:06X}\nstrength={}\n",
-            self.look.name(),
+            "tint=#{:06X}\nstrength={}\n",
             self.tint,
             self.strength
         );

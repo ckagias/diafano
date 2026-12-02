@@ -9,19 +9,18 @@ use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetClassNameW};
 use windows::core::{BOOL, s, w};
 
-use crate::settings::{Look, Settings};
+use crate::settings::Settings;
 
 const WCA_ACCENT_POLICY: u32 = 19;
 
 const ACCENT_DISABLED: u32 = 0;
 const ACCENT_ENABLE_TRANSPARENTGRADIENT: u32 = 2;
-const ACCENT_ENABLE_BLURBEHIND: u32 = 3;
-const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
 
 /// Tells the accent to use `color`.
 const FLAG_USE_COLOR: u32 = 2;
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct AccentPolicy {
     state: u32,
     flags: u32,
@@ -47,32 +46,37 @@ fn api() -> Option<SetWindowCompositionAttribute> {
     })
 }
 
-/// Applies the chosen look to every taskbar.
+/// Makes every taskbar see-through, tinted with the chosen colour.
 pub fn apply(settings: &Settings) {
-    let state = match settings.look {
-        Look::Clear => ACCENT_ENABLE_TRANSPARENTGRADIENT,
-        Look::Blur => ACCENT_ENABLE_BLURBEHIND,
-        Look::Acrylic => ACCENT_ENABLE_ACRYLICBLURBEHIND,
+    let policy = AccentPolicy {
+        state: ACCENT_ENABLE_TRANSPARENTGRADIENT,
+        flags: FLAG_USE_COLOR,
+        color: settings.gradient_color(),
+        animation: 0,
     };
-    set_all(AccentPolicy { state, flags: FLAG_USE_COLOR, color: settings.gradient_color(), animation: 0 });
+    for window in taskbars() {
+        set_accent(window, &policy);
+    }
 }
 
 /// Puts the accent back to what Windows uses.
 pub fn reset() {
-    set_all(AccentPolicy { state: ACCENT_DISABLED, flags: 0, color: 0, animation: 0 });
+    let policy = AccentPolicy { state: ACCENT_DISABLED, flags: 0, color: 0, animation: 0 };
+    for window in taskbars() {
+        set_accent(window, &policy);
+    }
 }
 
-fn set_all(mut policy: AccentPolicy) {
+fn set_accent(window: HWND, policy: &AccentPolicy) {
     let Some(set) = api() else { return };
-    for window in taskbars() {
-        let mut data = CompositionData {
-            attribute: WCA_ACCENT_POLICY,
-            data: &mut policy as *mut _ as *mut c_void,
-            size: size_of::<AccentPolicy>(),
-        };
-        unsafe {
-            let _ = set(window, &mut data);
-        }
+    let mut policy = *policy;
+    let mut data = CompositionData {
+        attribute: WCA_ACCENT_POLICY,
+        data: &mut policy as *mut _ as *mut c_void,
+        size: size_of::<AccentPolicy>(),
+    };
+    unsafe {
+        let _ = set(window, &mut data);
     }
 }
 

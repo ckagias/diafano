@@ -2,7 +2,7 @@
 //!
 //! It watches the taskbar's XAML tree and sets the opacity of the `BackgroundFill` and
 //! `BackgroundStroke` rectangles inside `Taskbar.TaskbarFrame` to 0, so the window's accent
-//! (clear, blur or acrylic, set by diafano.exe) shows through. When the diafano.exe process
+//! (a see-through tint, set by diafano.exe) shows through. When the diafano.exe process
 //! that injected it ends, for any reason (quit, crash, killed), it puts the background back.
 //!
 //! This code runs inside explorer.exe: it must never panic.

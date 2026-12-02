@@ -1,4 +1,4 @@
-//! Diafano: a clear, blurred or acrylic Windows taskbar, from a tray icon.
+//! Diafano: a see-through, tinted Windows taskbar, from a tray icon.
 
 #![windows_subsystem = "windows"]
 
@@ -34,13 +34,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-use settings::{Look, Settings};
+use settings::Settings;
 
 const WM_TRAY: u32 = WM_APP + 1;
 /// Posted by the injection thread: lparam is a boxed error message, or 0 on success.
 const WM_INJECTED: u32 = WM_APP + 2;
 
-const ID_LOOK: usize = 100; // + index into Look::ALL
 const ID_TINT: usize = 200;
 const ID_STRENGTH: usize = 300; // + a value from STRENGTHS
 const ID_QUIT: usize = 900;
@@ -185,7 +184,7 @@ fn tray(app: &App, action: windows::Win32::UI::Shell::NOTIFY_ICON_MESSAGE) {
     };
     let tip = match &app.problem {
         Some(problem) => format!("Diafano: {problem}"),
-        None => format!("Diafano: {}", app.settings.look.label()),
+        None => "Diafano".to_string(),
     };
     let tip: Vec<u16> = tip.encode_utf16().take(data.szTip.len() - 1).collect();
     data.szTip[..tip.len()].copy_from_slice(&tip);
@@ -198,12 +197,6 @@ fn show_menu(window: HWND) {
     let Some(settings) = with_app(|app| app.settings) else { return };
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
-        for (i, look) in Look::ALL.iter().enumerate() {
-            let checked = if *look == settings.look { MF_CHECKED } else { MF_STRING };
-            let label: Vec<u16> = look.label().encode_utf16().chain([0]).collect();
-            let _ = AppendMenuW(menu, MF_STRING | checked, ID_LOOK + i, PCWSTR(label.as_ptr()));
-        }
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(menu, MF_STRING, ID_TINT, w!("Tint colour…"));
         if let Ok(strength) = CreatePopupMenu() {
             for value in STRENGTHS {
@@ -245,9 +238,6 @@ fn on_command(window: HWND, id: usize) {
             let _ = DestroyWindow(window);
         },
         ID_TINT => pick_tint(window),
-        _ if (ID_LOOK..ID_LOOK + Look::ALL.len()).contains(&id) => {
-            change(|s| s.look = Look::ALL[id - ID_LOOK]);
-        }
         _ if (ID_STRENGTH..=ID_STRENGTH + 100).contains(&id) => {
             change(|s| s.strength = (id - ID_STRENGTH) as u8);
         }
