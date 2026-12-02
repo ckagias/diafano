@@ -5,7 +5,7 @@
 
 mod accent;
 mod detect;
-mod icon;
+mod install;
 mod inject;
 mod log;
 mod settings;
@@ -34,7 +34,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, DispatchMessageW, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY,
     EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_UNCLOAKED,
     EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GA_ROOT,
-    GetAncestor, GetCursorPos, GetMessageW, HICON, HMENU, IDI_APPLICATION, KillTimer, LoadIconW,
+    GetAncestor, GetCursorPos, GetSystemMetrics, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW,
+    SM_CXSMICON, SM_CYSMICON, GetMessageW, HICON, HMENU, IDI_APPLICATION, KillTimer, LoadIconW,
     MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, OBJID_WINDOW, PostMessageW,
     PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_SHOWNORMAL, SetForegroundWindow,
     SetTimer, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
@@ -94,6 +95,11 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 }
 
 fn main() {
+    match std::env::args().nth(1).as_deref() {
+        Some("--install") => return install::install(),
+        Some("--uninstall") => return install::uninstall(),
+        _ => {}
+    }
     unsafe {
         let _instance_lock = CreateMutexW(None, true, w!("Local\\Diafano"));
         if GetLastError() == ERROR_ALREADY_EXISTS {
@@ -128,9 +134,18 @@ fn main() {
             return;
         };
 
-        let icon = icon::create()
-            .or_else(|| LoadIconW(None, IDI_APPLICATION).ok())
-            .unwrap_or_default();
+        // The icon embedded by build.rs, at the tray's size.
+        let icon = LoadImageW(
+            Some(module.into()),
+            PCWSTR(1 as *const u16),
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            LR_DEFAULTCOLOR,
+        )
+        .map(|h| HICON(h.0))
+        .or_else(|_| LoadIconW(None, IDI_APPLICATION))
+        .unwrap_or_default();
         APP.with(|app| {
             *app.borrow_mut() = Some(App {
                 window,

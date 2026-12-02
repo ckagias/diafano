@@ -59,3 +59,20 @@ target\release\diafano.exe
 ```
 
 `diafano.exe` expects `diafano_tap.dll` in the same folder.
+
+## Install
+
+```
+target\release\diafano.exe --install
+```
+
+This is a per-user install, with no admin rights needed. It copies both files to
+`%LOCALAPPDATA%\Programs\Diafano`, adds a Start menu shortcut (so Windows search finds it)
+and an entry in Settings > Apps, then starts Diafano. "Open at boot" in the tray menu adds it
+to Task Manager's Startup apps. Running `--install` again from a new build updates it.
+
+To remove it, use Settings > Apps > Installed apps, or run `diafano.exe --uninstall`.
+
+The icon is drawn by `tools/make_icon.py` (`python3 tools/make_icon.py` rewrites
+`assets/diafano.ico`); `app/build.rs` embeds it, with version info, using the Windows SDK's
+`rc.exe`.
