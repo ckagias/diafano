@@ -41,6 +41,39 @@ pub struct VisualElement {
     pub NumChildren: u32,
 }
 
+/// Returned by `GetPropertyValuesChain`: owned by the receiver, so the strings are real BSTRs.
+#[repr(C)]
+pub struct PropertyChainSource {
+    pub Handle: InstanceHandle,
+    pub TargetType: BSTR,
+    pub Name: BSTR,
+    pub Source: i32,
+    pub SrcInfo: OwnedSourceInfo,
+}
+
+#[repr(C)]
+pub struct OwnedSourceInfo {
+    pub FileName: BSTR,
+    pub LineNumber: u32,
+    pub ColumnNumber: u32,
+    pub CharPosition: u32,
+    pub Hash: BSTR,
+}
+
+#[repr(C)]
+pub struct PropertyChainValue {
+    pub Index: u32,
+    pub Type: BSTR,
+    pub DeclaringType: BSTR,
+    pub ValueType: BSTR,
+    pub ItemType: BSTR,
+    pub Value: BSTR,
+    pub Overridden: i32,
+    pub MetadataBits: i64,
+    pub PropertyName: BSTR,
+    pub PropertyChainIndex: u32,
+}
+
 #[interface("AA7A8931-80E4-4FEC-8F3B-553F87B4966E")]
 pub unsafe trait IVisualTreeServiceCallback: IUnknown {
     pub fn OnVisualTreeChange(
@@ -72,9 +105,9 @@ pub unsafe trait IVisualTreeService: IUnknown {
         &self,
         instance: InstanceHandle,
         source_count: *mut u32,
-        sources: *mut *mut c_void,
+        sources: *mut *mut PropertyChainSource,
         property_count: *mut u32,
-        values: *mut *mut c_void,
+        values: *mut *mut PropertyChainValue,
     ) -> HRESULT;
     pub fn SetProperty(
         &self,

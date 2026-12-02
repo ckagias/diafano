@@ -5,6 +5,7 @@
 mod accent;
 mod icon;
 mod inject;
+mod log;
 mod settings;
 
 use std::cell::RefCell;
@@ -160,7 +161,9 @@ fn start_injection(window: HWND) {
     let window = window.0 as usize;
     std::thread::spawn(move || {
         // On failure the message carries the reason, which the window procedure takes back.
-        let problem = match inject::inject() {
+        let result = inject::inject();
+        log::write(&format!("injection: {result:?}"));
+        let problem = match result {
             Ok(()) => 0,
             Err(problem) => Box::into_raw(Box::new(problem)) as isize,
         };

@@ -9,6 +9,7 @@
 
 #![allow(non_snake_case)]
 
+mod log;
 mod xaml;
 
 use core::ffi::c_void;
@@ -19,7 +20,7 @@ use windows::Win32::Foundation::{
     CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_INVALIDARG, E_NOTIMPL, E_POINTER, HINSTANCE,
     HWND, LPARAM, LRESULT, S_FALSE, S_OK, WPARAM,
 };
-use windows::Win32::System::Com::{IClassFactory, IClassFactory_Impl};
+use windows::Win32::System::Com::{CoTaskMemFree, IClassFactory, IClassFactory_Impl};
 use windows::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
     GetModuleHandleExW,
@@ -119,11 +120,12 @@ impl IObjectWithSite_Impl for Tap_Impl {
         if let Ok(mut slot) = self.site.lock() {
             *slot = Some(Shared(site.clone()));
         }
+        log::write(&format!("connected, owner {owner}"));
 
         let state = Arc::new(State {
             service: Shared(service),
             callback: Mutex::new(None),
-            nodes: Mutex::new(HashMap::new()),
+            tree: Mutex::new(Tree { nodes: HashMap::new(), candidates: Vec::new() }),
             hidden: Mutex::new(Hidden { done: false, elements: Vec::new(), windows: Vec::new() }),
         });
         let callback: IVisualTreeServiceCallback2 = Watcher { state: state.clone() }.into();
@@ -136,7 +138,8 @@ impl IObjectWithSite_Impl for Tap_Impl {
         let callback = Shared(callback);
         std::thread::spawn(move || unsafe {
             let callback = callback;
-            let _ = advise_state.service.0.AdviseVisualTreeChange(callback.0.as_raw());
+            let result = advise_state.service.0.AdviseVisualTreeChange(callback.0.as_raw());
+            log::write(&format!("watching the visual tree: {}", result.message()));
         });
 
         std::thread::spawn(move || watch_owner(state, owner));
@@ -159,9 +162,53 @@ impl IObjectWithSite_Impl for Tap_Impl {
 struct State {
     service: Shared<IVisualTreeService2>,
     callback: Mutex<Option<Shared<IVisualTreeServiceCallback2>>>,
-    /// Every element seen, with whether it sits inside a `Taskbar.TaskbarFrame`.
-    nodes: Mutex<HashMap<InstanceHandle, bool>>,
+    tree: Mutex<Tree>,
     hidden: Mutex<Hidden>,
+}
+
+/// The elements seen so far. The tree does not arrive top-down: an element can be reported
+/// before the elements above it are linked in, so background rectangles wait as candidates
+/// until their ancestry is known.
+struct Tree {
+    /// element -> (parent, is a `Taskbar.TaskbarFrame`)
+    nodes: HashMap<InstanceHandle, (InstanceHandle, bool)>,
+    /// `BackgroundFill` / `BackgroundStroke` rectangles not yet known to be in a taskbar frame.
+    candidates: Vec<InstanceHandle>,
+}
+
+enum Ancestry {
+    InFrame,
+    NotInFrame,
+    Unknown,
+}
+
+impl Tree {
+    fn ancestry(&self, mut handle: InstanceHandle) -> Ancestry {
+        // A depth limit guards against a cycle from reused handles.
+        for _ in 0..64 {
+            match self.nodes.get(&handle) {
+                Some(&(_, true)) => return Ancestry::InFrame,
+                Some(&(0, false)) => return Ancestry::NotInFrame,
+                Some(&(parent, false)) => handle = parent,
+                None => return Ancestry::Unknown,
+            }
+        }
+        Ancestry::NotInFrame
+    }
+
+    /// Takes the candidates now known to be inside a taskbar frame.
+    fn take_ready(&mut self) -> Vec<InstanceHandle> {
+        let mut ready = Vec::new();
+        let candidates = std::mem::take(&mut self.candidates);
+        for handle in candidates {
+            match self.ancestry(handle) {
+                Ancestry::InFrame => ready.push(handle),
+                Ancestry::NotInFrame => {}
+                Ancestry::Unknown => self.candidates.push(handle),
+            }
+        }
+        ready
+    }
 }
 
 struct Hidden {
@@ -187,8 +234,9 @@ impl IVisualTreeServiceCallback_Impl for Watcher_Impl {
     ) -> HRESULT {
         let state = &self.state;
         if mutation == MUTATION_REMOVE {
-            if let Ok(mut nodes) = state.nodes.lock() {
-                nodes.remove(&element.Handle);
+            if let Ok(mut tree) = state.tree.lock() {
+                tree.nodes.remove(&element.Handle);
+                tree.candidates.retain(|&c| c != element.Handle);
             }
             if let Ok(mut hidden) = state.hidden.lock() {
                 hidden.elements.retain(|e| e.0 != element.Handle);
@@ -199,19 +247,19 @@ impl IVisualTreeServiceCallback_Impl for Watcher_Impl {
             return S_OK;
         }
 
-        let in_frame = {
-            let Ok(mut nodes) = state.nodes.lock() else { return S_OK };
-            let in_frame = nodes.get(&relation.Parent).copied().unwrap_or(false)
-                || wide_eq(element.Type, "Taskbar.TaskbarFrame");
-            nodes.insert(element.Handle, in_frame);
-            in_frame
+        let ready = {
+            let Ok(mut tree) = state.tree.lock() else { return S_OK };
+            let is_frame = wide_eq(element.Type, "Taskbar.TaskbarFrame");
+            tree.nodes.insert(element.Handle, (relation.Parent, is_frame));
+            if wide_eq(element.Type, "Windows.UI.Xaml.Shapes.Rectangle")
+                && (wide_eq(element.Name, "BackgroundFill") || wide_eq(element.Name, "BackgroundStroke"))
+            {
+                tree.candidates.push(element.Handle);
+            }
+            if tree.candidates.is_empty() { Vec::new() } else { tree.take_ready() }
         };
-
-        if in_frame
-            && wide_eq(element.Type, "Windows.UI.Xaml.Shapes.Rectangle")
-            && (wide_eq(element.Name, "BackgroundFill") || wide_eq(element.Name, "BackgroundStroke"))
-        {
-            hide(state, element.Handle);
+        for handle in ready {
+            hide(state, handle);
         }
         S_OK
     }
@@ -231,22 +279,26 @@ fn hide(state: &Arc<State>, handle: InstanceHandle) {
         if hidden.done || hidden.elements.iter().any(|e| e.0 == handle) {
             return;
         }
-        let Some(window) = restore_window(state, &mut hidden) else { return };
+        let Some(window) = restore_window(state, &mut hidden) else {
+            log::write("could not make the restore window");
+            return;
+        };
         window
     };
 
     let service = &state.service.0;
-    let mut index = 0;
+    let Some(index) = property_index(service, handle, "Opacity") else {
+        log::write("no Opacity property");
+        return;
+    };
     unsafe {
-        if service.GetPropertyIndex(handle, w!("Opacity"), &mut index).is_err() {
-            return;
-        }
         let type_name = BSTR::from("Windows.Foundation.Double");
         let zero = BSTR::from("0");
         let mut value = 0;
-        if service.CreateInstance(type_name.as_ptr(), zero.as_ptr(), &mut value).is_err()
-            || service.SetProperty(handle, value, index).is_err()
-        {
+        let created = service.CreateInstance(type_name.as_ptr(), zero.as_ptr(), &mut value);
+        let set = if created.is_ok() { service.SetProperty(handle, value, index) } else { created };
+        log::write(&format!("hiding element {handle:x}: {}", set.message()));
+        if set.is_err() {
             return;
         }
     }
@@ -263,6 +315,37 @@ fn hide(state: &Arc<State>, handle: InstanceHandle) {
         unsafe {
             let _ = service.ClearProperty(handle, index);
         }
+    }
+}
+
+/// Finds a property's index from the element's property chain. (`GetPropertyIndex` answers
+/// E_INVALIDARG for every name on the taskbar's XAML.)
+fn property_index(service: &IVisualTreeService2, handle: InstanceHandle, name: &str) -> Option<u32> {
+    let (mut source_count, mut sources) = (0u32, core::ptr::null_mut());
+    let (mut value_count, mut values) = (0u32, core::ptr::null_mut());
+    unsafe {
+        service
+            .GetPropertyValuesChain(handle, &mut source_count, &mut sources, &mut value_count, &mut values)
+            .ok()
+            .ok()?;
+        let found = (!values.is_null())
+            .then(|| core::slice::from_raw_parts(values, value_count as usize))
+            .and_then(|list| {
+                list.iter().find(|v| String::from_utf16_lossy(&v.PropertyName) == name).map(|v| v.Index)
+            });
+        // The arrays and every string in them belong to us now.
+        for list in [(sources as *mut c_void, source_count, true), (values as *mut c_void, value_count, false)] {
+            if list.0.is_null() {
+                continue;
+            }
+            if list.2 {
+                core::ptr::drop_in_place(core::ptr::slice_from_raw_parts_mut(sources, list.1 as usize));
+            } else {
+                core::ptr::drop_in_place(core::ptr::slice_from_raw_parts_mut(values, list.1 as usize));
+            }
+            CoTaskMemFree(Some(list.0));
+        }
+        found
     }
 }
 
@@ -304,7 +387,8 @@ fn restore_window(state: &Arc<State>, hidden: &mut Hidden) -> Option<usize> {
                 hidden.windows.push((thread, window.0 as usize));
                 Some(window.0 as usize)
             }
-            Err(_) => {
+            Err(e) => {
+                log::write(&format!("CreateWindowExW: {e}"));
                 drop(Arc::from_raw(param));
                 None
             }
@@ -355,6 +439,7 @@ fn restore_here(state: &State, window: usize) {
         }
         Err(_) => return,
     };
+    log::write(&format!("restoring {} element(s)", mine.len()));
     for (handle, index, _) in mine {
         unsafe {
             let _ = state.service.0.ClearProperty(handle, index);
