@@ -46,7 +46,10 @@ fn api() -> Option<SetWindowCompositionAttribute> {
     *API.get_or_init(|| unsafe {
         let user32 = GetModuleHandleW(w!("user32.dll")).ok()?;
         let proc = GetProcAddress(user32, s!("SetWindowCompositionAttribute"))?;
-        Some(core::mem::transmute::<_, SetWindowCompositionAttribute>(proc))
+        Some(core::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            SetWindowCompositionAttribute,
+        >(proc))
     })
 }
 
@@ -55,19 +58,46 @@ fn api() -> Option<SetWindowCompositionAttribute> {
 pub fn apply(taskbar: HWND, appearance: &Appearance) {
     let (state, show) = match appearance.accent {
         Accent::Normal => (ACCENT_DISABLED, SHOW_FILL | SHOW_LINE),
-        Accent::Opaque => (ACCENT_ENABLE_GRADIENT, if appearance.line { SHOW_LINE } else { 0 }),
-        Accent::Clear => (ACCENT_ENABLE_TRANSPARENTGRADIENT, if appearance.line { SHOW_LINE } else { 0 }),
+        Accent::Opaque => (
+            ACCENT_ENABLE_GRADIENT,
+            if appearance.line { SHOW_LINE } else { 0 },
+        ),
+        Accent::Clear => (
+            ACCENT_ENABLE_TRANSPARENTGRADIENT,
+            if appearance.line { SHOW_LINE } else { 0 },
+        ),
     };
-    let color = if state == ACCENT_DISABLED { 0 } else { appearance.gradient_color() };
-    let flags = if state == ACCENT_DISABLED { 0 } else { FLAG_USE_COLOR };
-    set_accent(taskbar, &AccentPolicy { state, flags, color, animation: 0 });
+    let color = if state == ACCENT_DISABLED {
+        0
+    } else {
+        appearance.gradient_color()
+    };
+    let flags = if state == ACCENT_DISABLED {
+        0
+    } else {
+        FLAG_USE_COLOR
+    };
+    set_accent(
+        taskbar,
+        &AccentPolicy {
+            state,
+            flags,
+            color,
+            animation: 0,
+        },
+    );
     tell_tap(taskbar, show);
 }
 
 /// Puts the accent back to what Windows uses. (The tap restores the XAML on its own when
 /// Diafano exits.)
 pub fn reset() {
-    let policy = AccentPolicy { state: ACCENT_DISABLED, flags: 0, color: 0, animation: 0 };
+    let policy = AccentPolicy {
+        state: ACCENT_DISABLED,
+        flags: 0,
+        color: 0,
+        animation: 0,
+    };
     for window in taskbars() {
         set_accent(window, &policy);
     }
@@ -84,7 +114,12 @@ fn tell_tap(taskbar: HWND, show: isize) {
     unsafe {
         let mut after = None;
         while let Ok(window) = FindWindowExW(Some(HWND_MESSAGE), after, w!("DiafanoTap2"), PCWSTR::null()) {
-            let _ = PostMessageW(Some(window), WM_SET_LOOK, WPARAM(taskbar.0 as usize), LPARAM(show));
+            let _ = PostMessageW(
+                Some(window),
+                WM_SET_LOOK,
+                WPARAM(taskbar.0 as usize),
+                LPARAM(show),
+            );
             // Taskbars the tap could not match to a window follow the main one.
             if is_main(taskbar) {
                 let _ = PostMessageW(Some(window), WM_SET_LOOK, WPARAM(0), LPARAM(show));

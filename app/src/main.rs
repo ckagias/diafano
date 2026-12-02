@@ -5,8 +5,8 @@
 
 mod accent;
 mod detect;
-mod install;
 mod inject;
+mod install;
 mod log;
 mod settings;
 mod startup;
@@ -22,25 +22,22 @@ use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
-use windows::Win32::UI::Controls::Dialogs::{
-    CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW,
-};
+use windows::Win32::UI::Controls::Dialogs::{CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW};
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFY_ICON_MESSAGE,
-    NOTIFYICONDATAW, ShellExecuteW, Shell_NotifyIconW,
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFY_ICON_MESSAGE, NOTIFYICONDATAW,
+    Shell_NotifyIconW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CHILDID_SELF, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-    DestroyWindow, DispatchMessageW, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY,
-    EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_UNCLOAKED,
-    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GA_ROOT,
-    GetAncestor, GetCursorPos, GetSystemMetrics, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW,
-    SM_CXSMICON, SM_CYSMICON, GetMessageW, HICON, HMENU, IDI_APPLICATION, KillTimer, LoadIconW,
-    MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, OBJID_WINDOW, PostMessageW,
-    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_SHOWNORMAL, SetForegroundWindow,
-    SetTimer, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
-    WINEVENT_OUTOFCONTEXT, WINDOW_EX_STYLE, WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
-    WM_LBUTTONUP, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
+    AppendMenuW, CHILDID_SELF, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    DispatchMessageW, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
+    EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_SYSTEM_MINIMIZESTART, GA_ROOT, GetAncestor, GetCursorPos, GetMessageW, GetSystemMetrics, HICON,
+    HMENU, IDI_APPLICATION, IMAGE_ICON, KillTimer, LR_DEFAULTCOLOR, LoadIconW, LoadImageW, MF_CHECKED,
+    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, OBJID_WINDOW, PostMessageW, PostQuitMessage,
+    RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SW_SHOWNORMAL, SetForegroundWindow,
+    SetTimer, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE,
+    WINEVENT_OUTOFCONTEXT, WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONUP, WM_NULL,
+    WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -137,7 +134,8 @@ fn main() {
         // The icon embedded by build.rs, at the tray's size.
         let icon = LoadImageW(
             Some(module.into()),
-            PCWSTR(1 as *const u16),
+            // MAKEINTRESOURCE(1): the id, not a pointer to text.
+            PCWSTR(std::ptr::without_provenance(1)),
             IMAGE_ICON,
             GetSystemMetrics(SM_CXSMICON),
             GetSystemMetrics(SM_CYSMICON),
@@ -171,7 +169,15 @@ fn main() {
             (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
             (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
         ] {
-            SetWinEventHook(first, last, None, Some(on_window_event), 0, 0, WINEVENT_OUTOFCONTEXT);
+            SetWinEventHook(
+                first,
+                last,
+                None,
+                Some(on_window_event),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            );
         }
 
         let mut message = MSG::default();
@@ -309,16 +315,32 @@ fn state_menu(state: State, settings: &Settings) -> Option<HMENU> {
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         }
         for (i, accent) in Accent::ALL.iter().enumerate() {
-            append(menu, base + ITEM_ACCENT + i, accent.label(), *accent == a.accent, true);
+            append(
+                menu,
+                base + ITEM_ACCENT + i,
+                accent.label(),
+                *accent == a.accent,
+                true,
+            );
         }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let tinted = a.accent != Accent::Normal;
         append(menu, base + ITEM_TINT, "Tint colour…", false, tinted);
         if let Ok(strength) = CreatePopupMenu() {
             for (i, value) in STRENGTHS.iter().enumerate() {
-                append(strength, base + ITEM_STRENGTH + i, &format!("{value}%"), *value == a.strength, true);
+                append(
+                    strength,
+                    base + ITEM_STRENGTH + i,
+                    &format!("{value}%"),
+                    *value == a.strength,
+                    true,
+                );
             }
-            let flags = if a.accent == Accent::Clear { MF_POPUP } else { MF_POPUP | MF_GRAYED };
+            let flags = if a.accent == Accent::Clear {
+                MF_POPUP
+            } else {
+                MF_POPUP | MF_GRAYED
+            };
             let _ = AppendMenuW(menu, flags, strength.0 as usize, w!("Tint strength"));
         }
         // Normal always has the line, as Windows draws it.
@@ -328,7 +350,9 @@ fn state_menu(state: State, settings: &Settings) -> Option<HMENU> {
 }
 
 fn show_menu(window: HWND) {
-    let Some(settings) = with_app(|app| app.settings) else { return };
+    let Some(settings) = with_app(|app| app.settings) else {
+        return;
+    };
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
         for state in State::ALL {
@@ -415,13 +439,19 @@ fn edit_settings() {
     }
     let path = HSTRING::from(path.as_os_str());
     unsafe {
-        ShellExecuteW(None, w!("open"), &path, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+        ShellExecuteW(
+            None,
+            w!("open"),
+            &path,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
     }
 }
 
 fn pick_tint(window: HWND, state: State) {
-    let Some((tint, mut custom)) = with_app(|app| (app.settings.get(state).tint, app.custom_colors))
-    else {
+    let Some((tint, mut custom)) = with_app(|app| (app.settings.get(state).tint, app.custom_colors)) else {
         return;
     };
     let rgb_to_colorref = |c: u32| COLORREF((c & 0xff) << 16 | (c & 0xff00) | (c >> 16 & 0xff));
@@ -450,12 +480,7 @@ fn pick_tint(window: HWND, state: State) {
     }
 }
 
-unsafe extern "system" fn window_proc(
-    window: HWND,
-    message: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
+unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match message {
         WM_TRAY => {
             let event = lparam.0 as u32;
@@ -482,8 +507,7 @@ unsafe extern "system" fn window_proc(
         }
         WM_POWERBROADCAST => refresh_soon(),
         WM_INJECTED => {
-            let problem = (lparam.0 != 0)
-                .then(|| *unsafe { Box::from_raw(lparam.0 as *mut String) });
+            let problem = (lparam.0 != 0).then(|| *unsafe { Box::from_raw(lparam.0 as *mut String) });
             with_app(|app| {
                 app.problem = problem;
                 tray(app, NIM_MODIFY);

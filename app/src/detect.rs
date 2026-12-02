@@ -8,14 +8,14 @@ use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromRect};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
-use windows::Win32::UI::Shell::{AppVisibility, IAppVisibility};
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
+use windows::Win32::UI::Shell::{AppVisibility, IAppVisibility};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -58,7 +58,9 @@ impl Scene {
                 }
                 _ => {}
             }
-            if class_name(foreground) == "XamlExplorerHostIslandWindow" && window_text(foreground) == "Task View" {
+            if class_name(foreground) == "XamlExplorerHostIslandWindow"
+                && window_text(foreground) == "Task View"
+            {
                 scene.task_view = true;
             }
         }
@@ -83,7 +85,11 @@ impl Scene {
     /// The order follows TranslucentTB's.
     pub fn state_for(&self, taskbar: HWND, settings: &Settings) -> State {
         let monitor = monitor_of(taskbar);
-        let (visible, maximised) = self.monitors.get(&(monitor.0 as isize)).copied().unwrap_or_default();
+        let (visible, maximised) = self
+            .monitors
+            .get(&(monitor.0 as isize))
+            .copied()
+            .unwrap_or_default();
         let candidates = [
             (State::StartOpened, self.start == Some(monitor)),
             (State::SearchOpened, self.search == Some(monitor)),
@@ -149,7 +155,8 @@ fn launcher_visible() -> bool {
             unsafe { CoCreateInstance(&AppVisibility, None, CLSCTX_INPROC_SERVER).ok() };
     }
     VISIBILITY.with(|v| {
-        v.as_ref().is_some_and(|v| unsafe { v.IsLauncherVisible() }.is_ok_and(|b| b.as_bool()))
+        v.as_ref()
+            .is_some_and(|v| unsafe { v.IsLauncherVisible() }.is_ok_and(|b| b.as_bool()))
     })
 }
 
@@ -178,7 +185,8 @@ fn process_name(window: HWND) -> Option<String> {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut buffer = [0u16; 260];
         let mut len = buffer.len() as u32;
-        let ok = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(buffer.as_mut_ptr()), &mut len);
+        let ok =
+            QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(buffer.as_mut_ptr()), &mut len);
         let _ = windows::Win32::Foundation::CloseHandle(process);
         ok.ok()?;
         let path = String::from_utf16_lossy(&buffer[..len as usize]);

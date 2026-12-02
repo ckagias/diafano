@@ -3,9 +3,7 @@
 use std::path::PathBuf;
 
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_NOT_FOUND, LPARAM, WPARAM};
-use windows::Win32::System::LibraryLoader::{
-    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
-};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, FindWindowW, GetWindowThreadProcessId, HWND_MESSAGE, PostMessageW, WM_APP,
@@ -58,7 +56,14 @@ pub fn inject() -> Result<(), String> {
         let pid = explorer_pid().ok_or("the taskbar is not running")?;
         let endpoint = HSTRING::from(format!("VisualDiagConnection{connection}"));
         let result = unsafe {
-            initialize(PCWSTR(endpoint.as_ptr()), pid, PCWSTR::null(), PCWSTR(dll.as_ptr()), CLSID_TAP, PCWSTR(owner.as_ptr()))
+            initialize(
+                PCWSTR(endpoint.as_ptr()),
+                pid,
+                PCWSTR::null(),
+                PCWSTR(dll.as_ptr()),
+                CLSID_TAP,
+                PCWSTR(owner.as_ptr()),
+            )
         };
         if result.is_ok() {
             return Ok(());
@@ -70,7 +75,10 @@ pub fn inject() -> Result<(), String> {
             attempts += 1;
             std::thread::sleep(std::time::Duration::from_millis(500));
         } else {
-            return Err(format!("InitializeXamlDiagnosticsEx failed: {}", result.message()));
+            return Err(format!(
+                "InitializeXamlDiagnosticsEx failed: {}",
+                result.message()
+            ));
         }
     }
 }
@@ -103,8 +111,8 @@ fn prepare_dll() -> Result<PathBuf, String> {
     let source = exe.with_file_name("diafano_tap.dll");
     let bytes = std::fs::read(&source).map_err(|e| format!("{}: {e}", source.display()))?;
 
-    let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is not set")?)
-        .join("Diafano");
+    let dir =
+        PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is not set")?).join("Diafano");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let name = format!("diafano_tap_{:016x}.dll", fnv1a(&bytes));
     let target = dir.join(&name);
@@ -126,5 +134,7 @@ fn prepare_dll() -> Result<PathBuf, String> {
 }
 
 fn fnv1a(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf29ce484222325, |hash, &b| (hash ^ b as u64).wrapping_mul(0x100000001b3))
+    bytes.iter().fold(0xcbf29ce484222325, |hash, &b| {
+        (hash ^ b as u64).wrapping_mul(0x100000001b3)
+    })
 }

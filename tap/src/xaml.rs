@@ -86,8 +86,7 @@ pub unsafe trait IVisualTreeServiceCallback: IUnknown {
 
 #[interface("BAD9EB88-AE77-4397-B948-5FA2DB0A19EA")]
 pub unsafe trait IVisualTreeServiceCallback2: IVisualTreeServiceCallback {
-    pub fn OnElementStateChanged(&self, element: InstanceHandle, state: i32, context: PCWSTR)
-    -> HRESULT;
+    pub fn OnElementStateChanged(&self, element: InstanceHandle, state: i32, context: PCWSTR) -> HRESULT;
 }
 
 #[interface("A593B11A-D17F-48BB-8F66-83910731C8A5")]
@@ -132,8 +131,7 @@ pub unsafe trait IVisualTreeService: IUnknown {
 #[interface("130F5136-EC43-4F61-89C7-9801A36D2E95")]
 pub unsafe trait IVisualTreeService2: IVisualTreeService {
     pub fn GetPropertyIndex(&self, object: InstanceHandle, name: PCWSTR, index: *mut u32) -> HRESULT;
-    pub fn GetProperty(&self, object: InstanceHandle, index: u32, value: *mut InstanceHandle)
-    -> HRESULT;
+    pub fn GetProperty(&self, object: InstanceHandle, index: u32, value: *mut InstanceHandle) -> HRESULT;
 }
 
 #[interface("18C9E2B6-3F43-4116-9F2B-FF935D7770D2")]

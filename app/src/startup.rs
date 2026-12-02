@@ -14,7 +14,9 @@ const NAME: PCWSTR = w!("Diafano");
 
 /// Whether Diafano is set to start at sign-in, from where this copy is.
 pub fn enabled() -> bool {
-    let Ok(exe) = std::env::current_exe() else { return false };
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
     read().is_some_and(|command| command.eq_ignore_ascii_case(&command_for(&exe)))
 }
 

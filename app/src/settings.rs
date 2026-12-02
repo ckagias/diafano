@@ -101,9 +101,17 @@ pub struct Appearance {
 impl Appearance {
     /// The tint as the accent policy wants it: 0xAABBGGRR.
     pub fn gradient_color(&self) -> u32 {
-        let strength = if self.accent == Accent::Opaque { 100 } else { self.strength.min(100) };
+        let strength = if self.accent == Accent::Opaque {
+            100
+        } else {
+            self.strength.min(100)
+        };
         let alpha = (strength as u32 * 255 + 50) / 100;
-        let (r, g, b) = ((self.tint >> 16) & 0xff, (self.tint >> 8) & 0xff, self.tint & 0xff);
+        let (r, g, b) = (
+            (self.tint >> 16) & 0xff,
+            (self.tint >> 8) & 0xff,
+            self.tint & 0xff,
+        );
         alpha << 24 | b << 16 | g << 8 | r
     }
 }
@@ -115,9 +123,24 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        let clear = Appearance { enabled: true, accent: Accent::Clear, tint: 0, strength: 0, line: false };
-        let normal = Appearance { enabled: true, accent: Accent::Normal, tint: 0, strength: 0, line: true };
-        let off = Appearance { enabled: false, ..clear };
+        let clear = Appearance {
+            enabled: true,
+            accent: Accent::Clear,
+            tint: 0,
+            strength: 0,
+            line: false,
+        };
+        let normal = Appearance {
+            enabled: true,
+            accent: Accent::Normal,
+            tint: 0,
+            strength: 0,
+            line: true,
+        };
+        let off = Appearance {
+            enabled: false,
+            ..clear
+        };
         let mut appearances = [off; 7];
         appearances[State::Desktop.index()] = clear;
         appearances[State::MaximisedWindow.index()] = normal;
@@ -147,7 +170,9 @@ impl Settings {
                 section = State::ALL.into_iter().find(|s| s.key() == name.trim());
                 continue;
             }
-            let (Some(state), Some((key, value))) = (section, line.split_once('=')) else { continue };
+            let (Some(state), Some((key, value))) = (section, line.split_once('=')) else {
+                continue;
+            };
             let (key, value) = (key.trim(), value.trim());
             let appearance = settings.get_mut(state);
             match key {

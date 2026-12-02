@@ -22,22 +22,21 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Once};
 
 use windows::Win32::Foundation::{
-    CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_INVALIDARG, E_NOTIMPL, E_POINTER, HINSTANCE,
-    HWND, LPARAM, LRESULT, S_FALSE, S_OK, WPARAM,
+    CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_INVALIDARG, E_NOTIMPL, E_POINTER, HINSTANCE, HWND,
+    LPARAM, LRESULT, S_FALSE, S_OK, WPARAM,
 };
 use windows::Win32::System::Com::{CoTaskMemFree, IClassFactory, IClassFactory_Impl};
 use windows::Win32::System::LibraryLoader::{
-    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-    GetModuleHandleExW,
+    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleExW,
 };
 use windows::Win32::System::Ole::{IObjectWithSite, IObjectWithSite_Impl};
 use windows::Win32::System::Threading::{
     GetCurrentThreadId, INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CREATESTRUCTW, CreateWindowExW, DefWindowProcW, GA_ROOT, GWLP_USERDATA,
-    GetAncestor, GetWindowLongPtrW, HWND_MESSAGE, PostMessageW, RegisterClassW, SetWindowLongPtrW, WM_APP,
-    WM_NCCREATE, WM_NCDESTROY, WNDCLASSW, WINDOW_EX_STYLE, WINDOW_STYLE,
+    CREATESTRUCTW, CreateWindowExW, DefWindowProcW, GA_ROOT, GWLP_USERDATA, GetAncestor, GetWindowLongPtrW,
+    HWND_MESSAGE, PostMessageW, RegisterClassW, SetWindowLongPtrW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
+    WM_NCCREATE, WM_NCDESTROY, WNDCLASSW,
 };
 use windows_core::{BOOL, BSTR, GUID, HRESULT, IUnknown, Interface, PCWSTR, Ref, implement, w};
 
@@ -67,11 +66,7 @@ unsafe impl<T> Send for Shared<T> {}
 unsafe impl<T> Sync for Shared<T> {}
 
 #[unsafe(no_mangle)]
-extern "system" fn DllGetClassObject(
-    clsid: *const GUID,
-    iid: *const GUID,
-    out: *mut *mut c_void,
-) -> HRESULT {
+extern "system" fn DllGetClassObject(clsid: *const GUID, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
     if clsid.is_null() || iid.is_null() || out.is_null() {
         return E_POINTER;
     }
@@ -104,7 +99,10 @@ impl IClassFactory_Impl for Factory_Impl {
         if !outer.is_null() {
             return Err(CLASS_E_NOAGGREGATION.into());
         }
-        let tap: IObjectWithSite = Tap { site: Mutex::new(None) }.into();
+        let tap: IObjectWithSite = Tap {
+            site: Mutex::new(None),
+        }
+        .into();
         unsafe { tap.query(iid, out).ok() }
     }
 
@@ -132,7 +130,10 @@ impl IObjectWithSite_Impl for Tap_Impl {
 
         let mut data = BSTR::new();
         unsafe { diagnostics.GetInitializationData(&mut data).ok()? };
-        let owner: u32 = String::from_utf16_lossy(&data).trim().parse().map_err(|_| E_INVALIDARG)?;
+        let owner: u32 = String::from_utf16_lossy(&data)
+            .trim()
+            .parse()
+            .map_err(|_| E_INVALIDARG)?;
 
         if let Ok(mut slot) = self.site.lock() {
             *slot = Some(Shared(site.clone()));
@@ -144,7 +145,10 @@ impl IObjectWithSite_Impl for Tap_Impl {
             diagnostics: Shared(diagnostics),
             callback: Mutex::new(None),
             tree: Mutex::new(Tree::default()),
-            looks: Mutex::new(Looks { owner: Some(owner), ..Looks::default() }),
+            looks: Mutex::new(Looks {
+                owner: Some(owner),
+                ..Looks::default()
+            }),
         });
         let callback: IVisualTreeServiceCallback2 = Watcher { state: state.clone() }.into();
         if let Ok(mut slot) = state.callback.lock() {
@@ -235,7 +239,11 @@ impl Tree {
                 Some(&(parent, kind)) => {
                     in_frame |= kind == Kind::Frame;
                     if parent == 0 {
-                        return if in_frame { Ancestry::InFrame(handle) } else { Ancestry::NotInFrame };
+                        return if in_frame {
+                            Ancestry::InFrame(handle)
+                        } else {
+                            Ancestry::NotInFrame
+                        };
                     }
                     handle = parent;
                 }
@@ -285,7 +293,12 @@ impl Looks {
         if self.owner.is_none() {
             return true;
         }
-        let wanted = self.wanted.get(&taskbar).or(self.wanted.get(&0)).copied().unwrap_or(0);
+        let wanted = self
+            .wanted
+            .get(&taskbar)
+            .or(self.wanted.get(&0))
+            .copied()
+            .unwrap_or(0);
         wanted & part.flag() != 0
     }
 }
@@ -322,8 +335,14 @@ impl IVisualTreeServiceCallback_Impl for Watcher_Impl {
         // fast and take explorer down. So this only records what it saw, and the work is
         // posted to the control window on this same thread, to run once XAML is done.
         let post = {
-            let Ok(mut tree) = state.tree.lock() else { return S_OK };
-            let kind = if wide_eq(element.Type, "Taskbar.TaskbarFrame") { Kind::Frame } else { Kind::Other };
+            let Ok(mut tree) = state.tree.lock() else {
+                return S_OK;
+            };
+            let kind = if wide_eq(element.Type, "Taskbar.TaskbarFrame") {
+                Kind::Frame
+            } else {
+                Kind::Other
+            };
             tree.nodes.insert(element.Handle, (relation.Parent, kind));
             if wide_eq(element.Type, "Windows.UI.Xaml.Shapes.Rectangle") {
                 if wide_eq(element.Name, "BackgroundFill") {
@@ -337,12 +356,19 @@ impl IVisualTreeServiceCallback_Impl for Watcher_Impl {
             post
         };
         if post {
-            let window = state.looks.lock().ok().and_then(|mut looks| {
-                control_window(state, &mut looks)
-            });
+            let window = state
+                .looks
+                .lock()
+                .ok()
+                .and_then(|mut looks| control_window(state, &mut looks));
             match window {
                 Some(window) => unsafe {
-                    let _ = PostMessageW(Some(HWND(window as *mut c_void)), WM_PROCESS, WPARAM(0), LPARAM(0));
+                    let _ = PostMessageW(
+                        Some(HWND(window as *mut c_void)),
+                        WM_PROCESS,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
                 },
                 None => {
                     if let Ok(mut tree) = state.tree.lock() {
@@ -368,7 +394,13 @@ fn taskbar_of(state: &State, root: InstanceHandle) -> usize {
     }
     let taskbar = unsafe {
         let mut inspectable = core::ptr::null_mut();
-        if state.diagnostics.0.GetIInspectableFromHandle(root, &mut inspectable).is_err() || inspectable.is_null() {
+        if state
+            .diagnostics
+            .0
+            .GetIInspectableFromHandle(root, &mut inspectable)
+            .is_err()
+            || inspectable.is_null()
+        {
             0
         } else {
             let unknown = IUnknown::from_raw(inspectable);
@@ -399,7 +431,13 @@ fn track(state: &Arc<State>, handle: InstanceHandle, part: Part, taskbar: usize)
             log::write("could not make the control window");
             return;
         };
-        looks.elements.push(Element { handle, part, taskbar, window, hidden: false });
+        looks.elements.push(Element {
+            handle,
+            part,
+            taskbar,
+            window,
+            hidden: false,
+        });
         window
     };
     sync(state, window);
@@ -414,7 +452,11 @@ fn sync(state: &State, window: usize) {
     };
     let changes: Vec<(InstanceHandle, bool)> = {
         let Ok(mut looks) = state.looks.lock() else { return };
-        let wanted: Vec<bool> = looks.elements.iter().map(|e| !looks.shows(e.taskbar, e.part)).collect();
+        let wanted: Vec<bool> = looks
+            .elements
+            .iter()
+            .map(|e| !looks.shows(e.taskbar, e.part))
+            .collect();
         looks
             .elements
             .iter_mut()
@@ -444,13 +486,21 @@ fn sync(state: &State, window: usize) {
                 let zero = BSTR::from("0");
                 let mut value = 0;
                 let created = service.CreateInstance(type_name.as_ptr(), zero.as_ptr(), &mut value);
-                if created.is_ok() { service.SetProperty(handle, value, index) } else { created }
+                if created.is_ok() {
+                    service.SetProperty(handle, value, index)
+                } else {
+                    created
+                }
             } else {
                 service.ClearProperty(handle, index)
             }
         };
         if result.is_err() {
-            log::write(&format!("{} element {handle:x}: {}", if hide { "hiding" } else { "showing" }, result.message()));
+            log::write(&format!(
+                "{} element {handle:x}: {}",
+                if hide { "hiding" } else { "showing" },
+                result.message()
+            ));
         }
     }
 }
@@ -462,16 +512,27 @@ fn property_index(service: &IVisualTreeService2, handle: InstanceHandle, name: &
     let (mut value_count, mut values) = (0u32, core::ptr::null_mut());
     unsafe {
         service
-            .GetPropertyValuesChain(handle, &mut source_count, &mut sources, &mut value_count, &mut values)
+            .GetPropertyValuesChain(
+                handle,
+                &mut source_count,
+                &mut sources,
+                &mut value_count,
+                &mut values,
+            )
             .ok()
             .ok()?;
         let found = (!values.is_null())
             .then(|| core::slice::from_raw_parts(values, value_count as usize))
             .and_then(|list| {
-                list.iter().find(|v| String::from_utf16_lossy(&v.PropertyName) == name).map(|v| v.Index)
+                list.iter()
+                    .find(|v| String::from_utf16_lossy(&v.PropertyName) == name)
+                    .map(|v| v.Index)
             });
         // The arrays and every string in them belong to us now.
-        for list in [(sources as *mut c_void, source_count, true), (values as *mut c_void, value_count, false)] {
+        for list in [
+            (sources as *mut c_void, source_count, true),
+            (values as *mut c_void, value_count, false),
+        ] {
             if list.0.is_null() {
                 continue;
             }
@@ -591,11 +652,9 @@ unsafe extern "system" fn control_proc(
                 std::thread::spawn(move || watch_owner(state, owner));
                 return LRESULT(0);
             }
-            WM_NCDESTROY => {
-                if !state.is_null() {
-                    SetWindowLongPtrW(window, GWLP_USERDATA, 0);
-                    drop(Arc::from_raw(state));
-                }
+            WM_NCDESTROY if !state.is_null() => {
+                SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+                drop(Arc::from_raw(state));
             }
             _ => {}
         }
@@ -649,7 +708,12 @@ fn watch_owner(state: Arc<State>, owner: u32) {
     };
     for (_, window) in windows {
         unsafe {
-            let _ = PostMessageW(Some(HWND(window as *mut c_void)), WM_RESTORE, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(
+                Some(HWND(window as *mut c_void)),
+                WM_RESTORE,
+                WPARAM(0),
+                LPARAM(0),
+            );
         }
     }
 }

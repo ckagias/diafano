@@ -46,7 +46,10 @@ pub fn install() {
 pub fn uninstall() {
     match try_uninstall() {
         Ok(()) => message("Diafano is uninstalled.", false),
-        Err(problem) => message(&format!("Diafano could not be fully uninstalled.\n\n{problem}"), true),
+        Err(problem) => message(
+            &format!("Diafano could not be fully uninstalled.\n\n{problem}"),
+            true,
+        ),
     }
 }
 
@@ -127,7 +130,9 @@ fn same_path(a: &Path, b: &Path) -> bool {
 /// Asks a running Diafano to quit (it restores the taskbar) and waits for it to go.
 fn close_running() {
     unsafe {
-        let Ok(window) = FindWindowW(w!("Diafano"), w!("Diafano")) else { return };
+        let Ok(window) = FindWindowW(w!("Diafano"), w!("Diafano")) else {
+            return;
+        };
         let mut pid = 0;
         GetWindowThreadProcessId(window, Some(&mut pid));
         let process = OpenProcess(PROCESS_SYNCHRONIZE, false, pid);
@@ -147,11 +152,14 @@ fn create_shortcut(exe: &Path, shortcut: &Path) -> Result<(), String> {
         let exe_text = HSTRING::from(exe.as_os_str());
         link.SetPath(&exe_text).map_err(|e| e.to_string())?;
         if let Some(dir) = exe.parent() {
-            link.SetWorkingDirectory(&HSTRING::from(dir.as_os_str())).map_err(|e| e.to_string())?;
+            link.SetWorkingDirectory(&HSTRING::from(dir.as_os_str()))
+                .map_err(|e| e.to_string())?;
         }
-        link.SetDescription(w!("A clear, tinted taskbar")).map_err(|e| e.to_string())?;
+        link.SetDescription(w!("A clear, tinted taskbar"))
+            .map_err(|e| e.to_string())?;
         let file: IPersistFile = link.cast().map_err(|e| e.to_string())?;
-        file.Save(&HSTRING::from(shortcut.as_os_str()), true).map_err(|e| e.to_string())
+        file.Save(&HSTRING::from(shortcut.as_os_str()), true)
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -192,7 +200,13 @@ fn register_uninstall(exe: &Path, dir: &Path) -> Result<(), String> {
             let _ = RegSetValueExW(key, &HSTRING::from(name), None, REG_SZ, Some(bytes));
         }
         for (name, value) in [("NoModify", 1u32), ("NoRepair", 1), ("EstimatedSize", size_kb)] {
-            let _ = RegSetValueExW(key, &HSTRING::from(name), None, REG_DWORD, Some(&value.to_le_bytes()));
+            let _ = RegSetValueExW(
+                key,
+                &HSTRING::from(name),
+                None,
+                REG_DWORD,
+                Some(&value.to_le_bytes()),
+            );
         }
         let _ = RegCloseKey(key);
     }
