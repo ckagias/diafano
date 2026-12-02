@@ -1,19 +1,23 @@
-//! Sets the taskbar windows' accent with the undocumented `SetWindowCompositionAttribute`.
-//! On Windows 11 this only shows once the taskbar's XAML background is hidden (see the tap).
+//! Sets each taskbar's look: its window accent, through the undocumented
+//! `SetWindowCompositionAttribute`, and its XAML background and line, through the tap.
+//! On Windows 11 the accent only shows once the XAML background is hidden.
 
 use core::ffi::c_void;
 use std::sync::OnceLock;
 
-use windows::Win32::Foundation::{HWND, LPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetClassNameW};
-use windows::core::{BOOL, s, w};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, FindWindowExW, GetClassNameW, HWND_MESSAGE, PostMessageW, WM_APP,
+};
+use windows::core::{BOOL, PCWSTR, s, w};
 
-use crate::settings::Settings;
+use crate::settings::{Accent, Appearance};
 
 const WCA_ACCENT_POLICY: u32 = 19;
 
 const ACCENT_DISABLED: u32 = 0;
+const ACCENT_ENABLE_GRADIENT: u32 = 1;
 const ACCENT_ENABLE_TRANSPARENTGRADIENT: u32 = 2;
 
 /// Tells the accent to use `color`.
@@ -46,25 +50,54 @@ fn api() -> Option<SetWindowCompositionAttribute> {
     })
 }
 
-/// Makes every taskbar see-through, tinted with the chosen colour.
-pub fn apply(settings: &Settings) {
-    let policy = AccentPolicy {
-        state: ACCENT_ENABLE_TRANSPARENTGRADIENT,
-        flags: FLAG_USE_COLOR,
-        color: settings.gradient_color(),
-        animation: 0,
+/// Gives one taskbar an appearance: the window's accent here, and the XAML background and
+/// line through the tap in explorer.exe.
+pub fn apply(taskbar: HWND, appearance: &Appearance) {
+    let (state, show) = match appearance.accent {
+        Accent::Normal => (ACCENT_DISABLED, SHOW_FILL | SHOW_LINE),
+        Accent::Opaque => (ACCENT_ENABLE_GRADIENT, if appearance.line { SHOW_LINE } else { 0 }),
+        Accent::Clear => (ACCENT_ENABLE_TRANSPARENTGRADIENT, if appearance.line { SHOW_LINE } else { 0 }),
     };
-    for window in taskbars() {
-        set_accent(window, &policy);
-    }
+    let color = if state == ACCENT_DISABLED { 0 } else { appearance.gradient_color() };
+    let flags = if state == ACCENT_DISABLED { 0 } else { FLAG_USE_COLOR };
+    set_accent(taskbar, &AccentPolicy { state, flags, color, animation: 0 });
+    tell_tap(taskbar, show);
 }
 
-/// Puts the accent back to what Windows uses.
+/// Puts the accent back to what Windows uses. (The tap restores the XAML on its own when
+/// Diafano exits.)
 pub fn reset() {
     let policy = AccentPolicy { state: ACCENT_DISABLED, flags: 0, color: 0, animation: 0 };
     for window in taskbars() {
         set_accent(window, &policy);
     }
+}
+
+/// Must match the tap.
+const WM_SET_LOOK: u32 = WM_APP + 2;
+const SHOW_FILL: isize = 1;
+const SHOW_LINE: isize = 2;
+
+/// Posts the wanted background and line to the tap's control window on each explorer UI
+/// thread. Each one changes only the taskbars it holds, and ignores a repeat.
+fn tell_tap(taskbar: HWND, show: isize) {
+    unsafe {
+        let mut after = None;
+        while let Ok(window) = FindWindowExW(Some(HWND_MESSAGE), after, w!("DiafanoTap"), PCWSTR::null()) {
+            let _ = PostMessageW(Some(window), WM_SET_LOOK, WPARAM(taskbar.0 as usize), LPARAM(show));
+            // Taskbars the tap could not match to a window follow the main one.
+            if is_main(taskbar) {
+                let _ = PostMessageW(Some(window), WM_SET_LOOK, WPARAM(0), LPARAM(show));
+            }
+            after = Some(window);
+        }
+    }
+}
+
+fn is_main(taskbar: HWND) -> bool {
+    let mut class = [0u16; 32];
+    let len = unsafe { GetClassNameW(taskbar, &mut class) } as usize;
+    String::from_utf16_lossy(&class[..len]) == "Shell_TrayWnd"
 }
 
 fn set_accent(window: HWND, policy: &AccentPolicy) {

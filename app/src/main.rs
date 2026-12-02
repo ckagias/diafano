@@ -1,14 +1,19 @@
-//! Diafano: a see-through, tinted Windows taskbar, from a tray icon.
+//! Diafano: a see-through, tinted Windows taskbar, from a tray icon. Each taskbar takes the
+//! look of the state it is in (desktop, a maximised window, Start open, and so on).
 
 #![windows_subsystem = "windows"]
 
 mod accent;
+mod detect;
 mod icon;
 mod inject;
 mod log;
 mod settings;
+mod startup;
 
 use std::cell::RefCell;
+use std::collections::HashMap;
+use std::time::SystemTime;
 
 use windows::Win32::Foundation::{
     COLORREF, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM,
@@ -20,43 +25,63 @@ use windows::Win32::UI::Controls::Dialogs::{
     CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW,
 };
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
-    Shell_NotifyIconW,
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFY_ICON_MESSAGE,
+    NOTIFYICONDATAW, ShellExecuteW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GetCursorPos, GetMessageW, HICON,
-    LoadIconW, IDI_APPLICATION, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG,
-    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
+    AppendMenuW, CHILDID_SELF, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+    DestroyWindow, DispatchMessageW, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY,
+    EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_UNCLOAKED,
+    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GA_ROOT,
+    GetAncestor, GetCursorPos, GetMessageW, HICON, HMENU, IDI_APPLICATION, KillTimer, LoadIconW,
+    MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, OBJID_WINDOW, PostMessageW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_SHOWNORMAL, SetForegroundWindow,
     SetTimer, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
     WINEVENT_OUTOFCONTEXT, WINDOW_EX_STYLE, WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
-    WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
+    WM_LBUTTONUP, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::{HSTRING, PCWSTR, w};
 
-use settings::Settings;
+use settings::{Accent, Settings, State};
 
 const WM_TRAY: u32 = WM_APP + 1;
 /// Posted by the injection thread: lparam is a boxed error message, or 0 on success.
 const WM_INJECTED: u32 = WM_APP + 2;
 
-const ID_TINT: usize = 200;
-const ID_STRENGTH: usize = 300; // + a value from STRENGTHS
-const ID_QUIT: usize = 900;
+/// Re-applies the looks and checks the settings file. Explorer sometimes puts its own
+/// accent back, and some changes (such as battery saver) come with no window event.
+const TIMER_TICK: usize = 1;
+const TICK_MS: u32 = 1000;
+/// Window events come in bursts: they are handled at most this long after the first one.
+const TIMER_SOON: usize = 2;
+const SOON_MS: u32 = 50;
+
+/// Menu ids: each state's submenu is `ID_STATE + state index * 100 + an item below`.
+const ID_STATE: usize = 1000;
+const ITEM_ENABLED: usize = 0;
+const ITEM_ACCENT: usize = 1; // + index into Accent::ALL
+const ITEM_TINT: usize = 10;
+const ITEM_STRENGTH: usize = 20; // + index into STRENGTHS
+const ITEM_LINE: usize = 30;
+const ID_BOOT: usize = 900;
+const ID_EDIT: usize = 901;
+const ID_QUIT: usize = 999;
 
 const STRENGTHS: [u8; 5] = [0, 25, 50, 75, 100];
-
-/// Explorer sometimes puts its own accent back; this is how often Diafano re-applies its own.
-const REAPPLY_MS: u32 = 1000;
 
 struct App {
     window: HWND,
     icon: HICON,
     settings: Settings,
+    /// When the settings file last changed, to notice edits made by hand.
+    settings_changed: Option<SystemTime>,
     taskbar_created: u32,
     /// Why the taskbar could not be reached, if it could not.
     problem: Option<String>,
     custom_colors: [COLORREF; 16],
+    soon_pending: bool,
+    /// The state each taskbar was last given, for the log.
+    states: HashMap<usize, State>,
 }
 
 thread_local! {
@@ -108,25 +133,28 @@ fn main() {
                 window,
                 icon,
                 settings: Settings::load(),
+                settings_changed: settings_modified(),
                 taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
                 problem: None,
                 custom_colors: [COLORREF(0x00ffffff); 16],
+                soon_pending: false,
+                states: HashMap::new(),
             })
         });
 
         with_app(|app| tray(app, NIM_ADD));
         start_injection(window);
-        reapply();
-        SetTimer(Some(window), 1, REAPPLY_MS, None);
-        let _hook = SetWinEventHook(
-            EVENT_SYSTEM_FOREGROUND,
-            EVENT_SYSTEM_FOREGROUND,
-            None,
-            Some(on_foreground),
-            0,
-            0,
-            WINEVENT_OUTOFCONTEXT,
-        );
+        refresh();
+        SetTimer(Some(window), TIMER_TICK, TICK_MS, None);
+        for (first, last) in [
+            (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+            (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+            (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
+            (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
+            (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
+        ] {
+            SetWinEventHook(first, last, None, Some(on_window_event), 0, 0, WINEVENT_OUTOFCONTEXT);
+        }
 
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).as_bool() {
@@ -140,28 +168,74 @@ fn main() {
     }
 }
 
-fn reapply() {
-    with_app(|app| accent::apply(&app.settings));
+/// Works out each taskbar's state and gives it that state's look.
+fn refresh() {
+    with_app(|app| {
+        let scene = detect::Scene::now();
+        for taskbar in accent::taskbars() {
+            let state = scene.state_for(taskbar, &app.settings);
+            accent::apply(taskbar, app.settings.get(state));
+            if app.states.insert(taskbar.0 as usize, state) != Some(state) {
+                log::write(&format!("taskbar {:x}: {}", taskbar.0 as usize, state.key()));
+            }
+        }
+    });
 }
 
-unsafe extern "system" fn on_foreground(
+fn refresh_soon() {
+    with_app(|app| {
+        if !app.soon_pending {
+            app.soon_pending = true;
+            unsafe { SetTimer(Some(app.window), TIMER_SOON, SOON_MS, None) };
+        }
+    });
+}
+
+unsafe extern "system" fn on_window_event(
     _: HWINEVENTHOOK,
-    _: u32,
-    _: HWND,
-    _: i32,
-    _: i32,
+    event: u32,
+    window: HWND,
+    object: i32,
+    child: i32,
     _: u32,
     _: u32,
 ) {
-    reapply();
+    if event == EVENT_SYSTEM_FOREGROUND {
+        refresh_soon();
+        return;
+    }
+    // Only whole top-level windows matter, not their parts, the caret or the cursor.
+    if object != OBJID_WINDOW.0 || child != CHILDID_SELF as i32 || window.is_invalid() {
+        return;
+    }
+    if unsafe { GetAncestor(window, GA_ROOT) } == window {
+        refresh_soon();
+    }
+}
+
+/// Picks up changes made to the settings file by hand.
+fn reload_if_edited() {
+    let changed = settings_modified();
+    let edited = with_app(|app| app.settings_changed != changed).unwrap_or(false);
+    if edited {
+        with_app(|app| {
+            app.settings = Settings::load();
+            app.settings_changed = changed;
+        });
+        log::write("settings reloaded");
+    }
+}
+
+fn settings_modified() -> Option<SystemTime> {
+    std::fs::metadata(settings::path()?).ok()?.modified().ok()
 }
 
 fn start_injection(window: HWND) {
     let window = window.0 as usize;
     std::thread::spawn(move || {
-        // On failure the message carries the reason, which the window procedure takes back.
         let result = inject::inject();
         log::write(&format!("injection: {result:?}"));
+        // On failure the message carries the reason, which the window procedure takes back.
         let problem = match result {
             Ok(()) => 0,
             Err(problem) => Box::into_raw(Box::new(problem)) as isize,
@@ -172,7 +246,7 @@ fn start_injection(window: HWND) {
     });
 }
 
-fn tray(app: &App, action: windows::Win32::UI::Shell::NOTIFY_ICON_MESSAGE) {
+fn tray(app: &App, action: NOTIFY_ICON_MESSAGE) {
     let mut data = NOTIFYICONDATAW {
         cbSize: size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: app.window,
@@ -193,26 +267,66 @@ fn tray(app: &App, action: windows::Win32::UI::Shell::NOTIFY_ICON_MESSAGE) {
     }
 }
 
+fn append(menu: HMENU, id: usize, label: &str, checked: bool, enabled: bool) {
+    let label: Vec<u16> = label.encode_utf16().chain([0]).collect();
+    let mut flags = MF_STRING;
+    if checked {
+        flags |= MF_CHECKED;
+    }
+    if !enabled {
+        flags |= MF_GRAYED;
+    }
+    unsafe {
+        let _ = AppendMenuW(menu, flags, id, PCWSTR(label.as_ptr()));
+    }
+}
+
+fn state_menu(state: State, settings: &Settings) -> Option<HMENU> {
+    let a = settings.get(state);
+    let base = ID_STATE + state.index() * 100;
+    unsafe {
+        let menu = CreatePopupMenu().ok()?;
+        if state != State::Desktop {
+            append(menu, base + ITEM_ENABLED, "Enabled", a.enabled, true);
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        }
+        for (i, accent) in Accent::ALL.iter().enumerate() {
+            append(menu, base + ITEM_ACCENT + i, accent.label(), *accent == a.accent, true);
+        }
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let tinted = a.accent != Accent::Normal;
+        append(menu, base + ITEM_TINT, "Tint colour…", false, tinted);
+        if let Ok(strength) = CreatePopupMenu() {
+            for (i, value) in STRENGTHS.iter().enumerate() {
+                append(strength, base + ITEM_STRENGTH + i, &format!("{value}%"), *value == a.strength, true);
+            }
+            let flags = if a.accent == Accent::Clear { MF_POPUP } else { MF_POPUP | MF_GRAYED };
+            let _ = AppendMenuW(menu, flags, strength.0 as usize, w!("Tint strength"));
+        }
+        // Normal always has the line, as Windows draws it.
+        append(menu, base + ITEM_LINE, "Show line", a.line || !tinted, tinted);
+        Some(menu)
+    }
+}
+
 fn show_menu(window: HWND) {
     let Some(settings) = with_app(|app| app.settings) else { return };
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
-        let _ = AppendMenuW(menu, MF_STRING, ID_TINT, w!("Tint colour…"));
-        if let Ok(strength) = CreatePopupMenu() {
-            for value in STRENGTHS {
-                let checked = if value == settings.strength { MF_CHECKED } else { MF_STRING };
-                let label: Vec<u16> = format!("{value}%").encode_utf16().chain([0]).collect();
-                let _ = AppendMenuW(
-                    strength,
-                    MF_STRING | checked,
-                    ID_STRENGTH + value as usize,
-                    PCWSTR(label.as_ptr()),
-                );
+        for state in State::ALL {
+            if let Some(submenu) = state_menu(state, &settings) {
+                let label: Vec<u16> = state.label().encode_utf16().chain([0]).collect();
+                let _ = AppendMenuW(menu, MF_POPUP, submenu.0 as usize, PCWSTR(label.as_ptr()));
             }
-            let _ = AppendMenuW(menu, MF_POPUP, strength.0 as usize, w!("Tint strength"));
+            if state == State::Desktop {
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+            }
         }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-        let _ = AppendMenuW(menu, MF_STRING, ID_QUIT, w!("Quit"));
+        append(menu, ID_BOOT, "Open at boot", startup::enabled(), true);
+        append(menu, ID_EDIT, "Edit settings", false, true);
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        append(menu, ID_QUIT, "Quit", false, true);
 
         let mut cursor = POINT::default();
         let _ = GetCursorPos(&mut cursor);
@@ -237,9 +351,27 @@ fn on_command(window: HWND, id: usize) {
         ID_QUIT => unsafe {
             let _ = DestroyWindow(window);
         },
-        ID_TINT => pick_tint(window),
-        _ if (ID_STRENGTH..=ID_STRENGTH + 100).contains(&id) => {
-            change(|s| s.strength = (id - ID_STRENGTH) as u8);
+        ID_BOOT => {
+            if let Err(problem) = startup::set(!startup::enabled()) {
+                log::write(&format!("open at boot: {problem}"));
+            }
+        }
+        ID_EDIT => edit_settings(),
+        _ if (ID_STATE..ID_STATE + State::ALL.len() * 100).contains(&id) => {
+            let state = State::ALL[(id - ID_STATE) / 100];
+            let item = (id - ID_STATE) % 100;
+            match item {
+                ITEM_ENABLED => change(|s| s.get_mut(state).enabled ^= true),
+                ITEM_TINT => pick_tint(window, state),
+                ITEM_LINE => change(|s| s.get_mut(state).line ^= true),
+                _ if (ITEM_ACCENT..ITEM_ACCENT + Accent::ALL.len()).contains(&item) => {
+                    change(|s| s.get_mut(state).accent = Accent::ALL[item - ITEM_ACCENT]);
+                }
+                _ if (ITEM_STRENGTH..ITEM_STRENGTH + STRENGTHS.len()).contains(&item) => {
+                    change(|s| s.get_mut(state).strength = STRENGTHS[item - ITEM_STRENGTH]);
+                }
+                _ => {}
+            }
         }
         _ => {}
     }
@@ -249,13 +381,29 @@ fn change(f: impl FnOnce(&mut Settings)) {
     with_app(|app| {
         f(&mut app.settings);
         app.settings.save();
-        accent::apply(&app.settings);
-        tray(app, NIM_MODIFY);
+        app.settings_changed = settings_modified();
     });
+    refresh();
 }
 
-fn pick_tint(window: HWND) {
-    let Some((tint, mut custom)) = with_app(|app| (app.settings.tint, app.custom_colors)) else {
+/// Opens the settings file in the user's editor. Saved edits are picked up by the tick.
+fn edit_settings() {
+    let Some(path) = settings::path() else { return };
+    if !path.exists() {
+        with_app(|app| {
+            app.settings.save();
+            app.settings_changed = settings_modified();
+        });
+    }
+    let path = HSTRING::from(path.as_os_str());
+    unsafe {
+        ShellExecuteW(None, w!("open"), &path, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+    }
+}
+
+fn pick_tint(window: HWND, state: State) {
+    let Some((tint, mut custom)) = with_app(|app| (app.settings.get(state).tint, app.custom_colors))
+    else {
         return;
     };
     let rgb_to_colorref = |c: u32| COLORREF((c & 0xff) << 16 | (c & 0xff00) | (c >> 16 & 0xff));
@@ -274,10 +422,11 @@ fn pick_tint(window: HWND) {
         let c = dialog.rgbResult.0;
         let tint = (c & 0xff) << 16 | (c & 0xff00) | (c >> 16 & 0xff);
         change(|s| {
-            s.tint = tint;
+            let a = s.get_mut(state);
+            a.tint = tint;
             // A colour with no strength would change nothing, which reads as broken.
-            if s.strength == 0 {
-                s.strength = 50;
+            if a.strength == 0 && a.accent == Accent::Clear {
+                a.strength = 50;
             }
         });
     }
@@ -302,9 +451,18 @@ unsafe extern "system" fn window_proc(
             return LRESULT(0);
         }
         WM_TIMER => {
-            reapply();
+            if wparam.0 == TIMER_SOON {
+                unsafe {
+                    let _ = KillTimer(Some(window), TIMER_SOON);
+                }
+                with_app(|app| app.soon_pending = false);
+            } else {
+                reload_if_edited();
+            }
+            refresh();
             return LRESULT(0);
         }
+        WM_POWERBROADCAST => refresh_soon(),
         WM_INJECTED => {
             let problem = (lparam.0 != 0)
                 .then(|| *unsafe { Box::from_raw(lparam.0 as *mut String) });
@@ -312,6 +470,7 @@ unsafe extern "system" fn window_proc(
                 app.problem = problem;
                 tray(app, NIM_MODIFY);
             });
+            refresh();
             return LRESULT(0);
         }
         WM_DESTROY => {
@@ -324,9 +483,12 @@ unsafe extern "system" fn window_proc(
     // Explorer restarted: the tray icon and the tap are gone with the old one.
     let taskbar_created = with_app(|app| app.taskbar_created).unwrap_or(0);
     if taskbar_created != 0 && message == taskbar_created {
-        with_app(|app| tray(app, NIM_ADD));
+        with_app(|app| {
+            tray(app, NIM_ADD);
+            app.states.clear();
+        });
         start_injection(window);
-        reapply();
+        refresh();
         return LRESULT(0);
     }
 

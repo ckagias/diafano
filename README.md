@@ -2,11 +2,20 @@
 
 A faster, lighter take on TranslucentTB, written in Rust. *Diafano* is Greek for "transparent".
 
-## First version
+## What it does
 
-- Make the Windows taskbar see-through, with a tint colour.
-- A tray icon to pick the tint and to quit.
-- Put the taskbar back as it was on exit, and also if Diafano crashes.
+- Makes the Windows taskbar Normal, Opaque or Clear, with a tint colour and strength, and
+  with or without the line along its top edge.
+- Gives each taskbar the look of the state it is in, as TranslucentTB does: Desktop,
+  Visible window, Maximised window, Start opened, Search opened, Task View opened and
+  Battery saver. Each state except Desktop can be turned off; the first one that applies wins,
+  in the order Start, Search, Task View, Battery saver, Maximised window, Visible window.
+- A tray menu for all of it, plus Open at boot and Edit settings. Edits saved to the settings
+  file apply within a second.
+- Puts the taskbar back as it was on exit, and also if Diafano crashes or is killed.
+
+Not copied from TranslucentTB: blur and acrylic (they draw solid black on build 26300), the
+Aero Peek button (Windows 10 only), and per-window rules.
 
 ## What we already know (from the Limani project)
 
@@ -22,13 +31,15 @@ A faster, lighter take on TranslucentTB, written in Rust. *Diafano* is Greek for
 
 Diafano has two parts:
 
-- **`diafano.exe`** (`app/`) is the tray icon. It makes the taskbar see-through with a tint,
-  through `SetWindowCompositionAttribute`, and re-applies it to keep it in place. (Blur was
-  dropped: on build 26300 the accent's blur and acrylic draw solid black.)
+- **`diafano.exe`** (`app/`) is the tray icon. It watches window events to work out each
+  taskbar's state, sets the taskbar window's accent through `SetWindowCompositionAttribute`,
+  and tells the tap whether to show the background and the line.
 - **`diafano_tap.dll`** (`tap/`) is loaded into `explorer.exe` with `InitializeXamlDiagnosticsEx`.
-  It sets the opacity of the `BackgroundFill` and `BackgroundStroke` rectangles inside
-  `Taskbar.TaskbarFrame` to 0, so the tint shows through. It waits on the `diafano.exe`
-  process, and when that process ends (quit, crash or killed) it puts the background back.
+  It finds the `BackgroundFill` and `BackgroundStroke` (line) rectangles inside each
+  `Taskbar.TaskbarFrame`, matches them to their taskbar window, and sets their opacity to 0 or
+  back as `diafano.exe` asks (through messages to its `DiafanoTap` windows). It waits on the
+  `diafano.exe` process, and when that process ends (quit, crash or killed) it puts
+  everything back.
 
 Explorer keeps a loaded DLL locked until it restarts, so `diafano.exe` copies the DLL to
 `%LOCALAPPDATA%\Diafano\` under a name made from its contents and loads that copy.

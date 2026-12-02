@@ -1,9 +1,13 @@
 //! Diafano's taskbar helper. `InitializeXamlDiagnosticsEx` loads this DLL into explorer.exe.
 //!
-//! It watches the taskbar's XAML tree and sets the opacity of the `BackgroundFill` and
-//! `BackgroundStroke` rectangles inside `Taskbar.TaskbarFrame` to 0, so the window's accent
-//! (a see-through tint, set by diafano.exe) shows through. When the diafano.exe process
-//! that injected it ends, for any reason (quit, crash, killed), it puts the background back.
+//! It watches the taskbar's XAML tree for the `BackgroundFill` and `BackgroundStroke` (the
+//! line) rectangles inside each `Taskbar.TaskbarFrame`, and shows or hides them per taskbar as
+//! diafano.exe asks, so the window's accent (set by diafano.exe) shows through. When the
+//! diafano.exe process that injected it ends, for any reason (quit, crash, killed), it puts
+//! everything back.
+//!
+//! diafano.exe talks to it by posting `WM_SET_LOOK` to every message-only window of class
+//! `DiafanoTap`: there is one per explorer UI thread that holds a taskbar.
 //!
 //! This code runs inside explorer.exe: it must never panic.
 
@@ -30,8 +34,8 @@ use windows::Win32::System::Threading::{
     GetCurrentThreadId, INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
-    GetWindowLongPtrW, HWND_MESSAGE, PostMessageW, RegisterClassW, SetWindowLongPtrW, WM_APP,
+    CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, GA_ROOT, GWLP_USERDATA,
+    GetAncestor, GetWindowLongPtrW, HWND_MESSAGE, PostMessageW, RegisterClassW, SetWindowLongPtrW, WM_APP,
     WM_NCCREATE, WM_NCDESTROY, WNDCLASSW, WINDOW_EX_STYLE, WINDOW_STYLE,
 };
 use windows_core::{BOOL, BSTR, GUID, HRESULT, IUnknown, Interface, PCWSTR, Ref, implement, w};
@@ -42,7 +46,12 @@ use xaml::*;
 pub const CLSID_TAP: GUID = GUID::from_u128(0x0706b608_1ca5_4cff_aa96_142cb2e8d0c5);
 
 const WM_RESTORE: u32 = WM_APP + 1;
-const CLASS_NAME: PCWSTR = w!("DiafanoTapRestore");
+/// wparam: the taskbar window (0 for taskbars whose window is not known); lparam: `SHOW_*`.
+/// Must match the app.
+const WM_SET_LOOK: u32 = WM_APP + 2;
+const SHOW_FILL: isize = 1;
+const SHOW_LINE: isize = 2;
+const CLASS_NAME: PCWSTR = w!("DiafanoTap");
 
 /// Holds a COM pointer that is only used in ways XAML diagnostics allows across threads.
 struct Shared<T>(T);
@@ -124,9 +133,10 @@ impl IObjectWithSite_Impl for Tap_Impl {
 
         let state = Arc::new(State {
             service: Shared(service),
+            diagnostics: Shared(diagnostics),
             callback: Mutex::new(None),
-            tree: Mutex::new(Tree { nodes: HashMap::new(), candidates: Vec::new() }),
-            hidden: Mutex::new(Hidden { done: false, elements: Vec::new(), windows: Vec::new() }),
+            tree: Mutex::new(Tree::default()),
+            looks: Mutex::new(Looks::default()),
         });
         let callback: IVisualTreeServiceCallback2 = Watcher { state: state.clone() }.into();
         if let Ok(mut slot) = state.callback.lock() {
@@ -161,63 +171,110 @@ impl IObjectWithSite_Impl for Tap_Impl {
 
 struct State {
     service: Shared<IVisualTreeService2>,
+    diagnostics: Shared<IXamlDiagnostics>,
     callback: Mutex<Option<Shared<IVisualTreeServiceCallback2>>>,
     tree: Mutex<Tree>,
-    hidden: Mutex<Hidden>,
+    looks: Mutex<Looks>,
 }
 
-/// The elements seen so far. The tree does not arrive top-down: an element can be reported
-/// before the elements above it are linked in, so background rectangles wait as candidates
-/// until their ancestry is known.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Fill,
+    Line,
+}
+
+impl Part {
+    fn flag(self) -> isize {
+        match self {
+            Part::Fill => SHOW_FILL,
+            Part::Line => SHOW_LINE,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Frame,
+    Other,
+}
+
+/// The elements seen so far. Background rectangles wait as candidates until their ancestry
+/// is known, in case an element is reported before the ones above it.
+#[derive(Default)]
 struct Tree {
-    /// element -> (parent, is a `Taskbar.TaskbarFrame`)
-    nodes: HashMap<InstanceHandle, (InstanceHandle, bool)>,
-    /// `BackgroundFill` / `BackgroundStroke` rectangles not yet known to be in a taskbar frame.
-    candidates: Vec<InstanceHandle>,
+    /// element -> (parent, kind)
+    nodes: HashMap<InstanceHandle, (InstanceHandle, Kind)>,
+    candidates: Vec<(InstanceHandle, Part)>,
+    /// XAML root (a DesktopWindowXamlSource) -> its taskbar window, once looked up.
+    roots: HashMap<InstanceHandle, usize>,
 }
 
 enum Ancestry {
-    InFrame,
+    /// In a taskbar frame, under this root.
+    InFrame(InstanceHandle),
     NotInFrame,
     Unknown,
 }
 
 impl Tree {
     fn ancestry(&self, mut handle: InstanceHandle) -> Ancestry {
+        let mut in_frame = false;
         // A depth limit guards against a cycle from reused handles.
         for _ in 0..64 {
             match self.nodes.get(&handle) {
-                Some(&(_, true)) => return Ancestry::InFrame,
-                Some(&(0, false)) => return Ancestry::NotInFrame,
-                Some(&(parent, false)) => handle = parent,
+                Some(&(parent, kind)) => {
+                    in_frame |= kind == Kind::Frame;
+                    if parent == 0 {
+                        return if in_frame { Ancestry::InFrame(handle) } else { Ancestry::NotInFrame };
+                    }
+                    handle = parent;
+                }
                 None => return Ancestry::Unknown,
             }
         }
         Ancestry::NotInFrame
     }
 
-    /// Takes the candidates now known to be inside a taskbar frame.
-    fn take_ready(&mut self) -> Vec<InstanceHandle> {
+    /// Takes the candidates now known to be inside a taskbar frame, with their root.
+    fn take_ready(&mut self) -> Vec<(InstanceHandle, Part, InstanceHandle)> {
         let mut ready = Vec::new();
-        let candidates = std::mem::take(&mut self.candidates);
-        for handle in candidates {
+        for (handle, part) in std::mem::take(&mut self.candidates) {
             match self.ancestry(handle) {
-                Ancestry::InFrame => ready.push(handle),
+                Ancestry::InFrame(root) => ready.push((handle, part, root)),
                 Ancestry::NotInFrame => {}
-                Ancestry::Unknown => self.candidates.push(handle),
+                Ancestry::Unknown => self.candidates.push((handle, part)),
             }
         }
         ready
     }
 }
 
-struct Hidden {
-    /// Set once the owner process has ended: nothing new gets hidden after that.
+#[derive(Default)]
+struct Looks {
+    /// Set once the owner process has ended: nothing changes after that.
     done: bool,
-    /// (element, Opacity property index, the restore window on the element's UI thread)
-    elements: Vec<(InstanceHandle, u32, usize)>,
-    /// One restore window per UI thread: (thread id, window).
+    elements: Vec<Element>,
+    /// One control window per UI thread: (thread id, window).
     windows: Vec<(u32, usize)>,
+    /// What diafano.exe asked for, per taskbar window (0: any taskbar not listed).
+    wanted: HashMap<usize, isize>,
+    opacity: Option<u32>,
+}
+
+struct Element {
+    handle: InstanceHandle,
+    part: Part,
+    taskbar: usize,
+    /// The control window on the element's UI thread.
+    window: usize,
+    hidden: bool,
+}
+
+impl Looks {
+    fn shows(&self, taskbar: usize, part: Part) -> bool {
+        let wanted = self.wanted.get(&taskbar).or(self.wanted.get(&0)).copied().unwrap_or(0);
+        wanted & part.flag() != 0
+    }
 }
 
 #[implement(IVisualTreeServiceCallback2)]
@@ -236,10 +293,11 @@ impl IVisualTreeServiceCallback_Impl for Watcher_Impl {
         if mutation == MUTATION_REMOVE {
             if let Ok(mut tree) = state.tree.lock() {
                 tree.nodes.remove(&element.Handle);
-                tree.candidates.retain(|&c| c != element.Handle);
+                tree.roots.remove(&element.Handle);
+                tree.candidates.retain(|c| c.0 != element.Handle);
             }
-            if let Ok(mut hidden) = state.hidden.lock() {
-                hidden.elements.retain(|e| e.0 != element.Handle);
+            if let Ok(mut looks) = state.looks.lock() {
+                looks.elements.retain(|e| e.handle != element.Handle);
             }
             return S_OK;
         }
@@ -249,17 +307,20 @@ impl IVisualTreeServiceCallback_Impl for Watcher_Impl {
 
         let ready = {
             let Ok(mut tree) = state.tree.lock() else { return S_OK };
-            let is_frame = wide_eq(element.Type, "Taskbar.TaskbarFrame");
-            tree.nodes.insert(element.Handle, (relation.Parent, is_frame));
-            if wide_eq(element.Type, "Windows.UI.Xaml.Shapes.Rectangle")
-                && (wide_eq(element.Name, "BackgroundFill") || wide_eq(element.Name, "BackgroundStroke"))
-            {
-                tree.candidates.push(element.Handle);
+            let kind = if wide_eq(element.Type, "Taskbar.TaskbarFrame") { Kind::Frame } else { Kind::Other };
+            tree.nodes.insert(element.Handle, (relation.Parent, kind));
+            if wide_eq(element.Type, "Windows.UI.Xaml.Shapes.Rectangle") {
+                if wide_eq(element.Name, "BackgroundFill") {
+                    tree.candidates.push((element.Handle, Part::Fill));
+                } else if wide_eq(element.Name, "BackgroundStroke") {
+                    tree.candidates.push((element.Handle, Part::Line));
+                }
             }
             if tree.candidates.is_empty() { Vec::new() } else { tree.take_ready() }
         };
-        for handle in ready {
-            hide(state, handle);
+        for (handle, part, root) in ready {
+            let taskbar = taskbar_of(state, root);
+            track(state, handle, part, taskbar);
         }
         S_OK
     }
@@ -271,49 +332,99 @@ impl IVisualTreeServiceCallback2_Impl for Watcher_Impl {
     }
 }
 
-/// Runs on the element's UI thread. No lock is held across the XAML calls, since XAML may call
-/// back into `OnVisualTreeChange` on this same thread while they run.
-fn hide(state: &Arc<State>, handle: InstanceHandle) {
+/// The taskbar window a XAML root is drawn in, or 0 if it cannot be found.
+fn taskbar_of(state: &State, root: InstanceHandle) -> usize {
+    if let Some(&taskbar) = state.tree.lock().ok().as_ref().and_then(|t| t.roots.get(&root)) {
+        return taskbar;
+    }
+    let taskbar = unsafe {
+        let mut inspectable = core::ptr::null_mut();
+        if state.diagnostics.0.GetIInspectableFromHandle(root, &mut inspectable).is_err() || inspectable.is_null() {
+            0
+        } else {
+            let unknown = IUnknown::from_raw(inspectable);
+            let mut window = HWND::default();
+            match unknown.cast::<IDesktopWindowXamlSourceNative>() {
+                Ok(source) if source.get_WindowHandle(&mut window).is_ok() => {
+                    GetAncestor(window, GA_ROOT).0 as usize
+                }
+                _ => 0,
+            }
+        }
+    };
+    if let Ok(mut tree) = state.tree.lock() {
+        tree.roots.insert(root, taskbar);
+    }
+    log::write(&format!("taskbar window {taskbar:x}"));
+    taskbar
+}
+
+/// Starts following a background rectangle. Runs on its UI thread.
+fn track(state: &Arc<State>, handle: InstanceHandle, part: Part, taskbar: usize) {
     let window = {
-        let Ok(mut hidden) = state.hidden.lock() else { return };
-        if hidden.done || hidden.elements.iter().any(|e| e.0 == handle) {
+        let Ok(mut looks) = state.looks.lock() else { return };
+        if looks.done || looks.elements.iter().any(|e| e.handle == handle) {
             return;
         }
-        let Some(window) = restore_window(state, &mut hidden) else {
-            log::write("could not make the restore window");
+        let Some(window) = control_window(state, &mut looks) else {
+            log::write("could not make the control window");
             return;
         };
+        looks.elements.push(Element { handle, part, taskbar, window, hidden: false });
         window
     };
+    sync(state, window);
+}
 
-    let service = &state.service.0;
-    let Some(index) = property_index(service, handle, "Opacity") else {
-        log::write("no Opacity property");
-        return;
+/// Brings every element on this window's thread in line with what was asked for.
+/// No lock is held across the XAML calls, since XAML may call back into this thread.
+fn sync(state: &State, window: usize) {
+    let mut opacity = match state.looks.lock() {
+        Ok(looks) => looks.opacity,
+        Err(_) => return,
     };
-    unsafe {
-        let type_name = BSTR::from("Windows.Foundation.Double");
-        let zero = BSTR::from("0");
-        let mut value = 0;
-        let created = service.CreateInstance(type_name.as_ptr(), zero.as_ptr(), &mut value);
-        let set = if created.is_ok() { service.SetProperty(handle, value, index) } else { created };
-        log::write(&format!("hiding element {handle:x}: {}", set.message()));
-        if set.is_err() {
+    let changes: Vec<(InstanceHandle, bool)> = {
+        let Ok(mut looks) = state.looks.lock() else { return };
+        if looks.done {
             return;
         }
-    }
-
-    let undo = match state.hidden.lock() {
-        Ok(mut hidden) if !hidden.done => {
-            hidden.elements.push((handle, index, window));
-            false
-        }
-        _ => true,
+        let wanted: Vec<bool> = looks.elements.iter().map(|e| !looks.shows(e.taskbar, e.part)).collect();
+        looks
+            .elements
+            .iter_mut()
+            .zip(wanted)
+            .filter(|(e, hide)| e.window == window && e.hidden != *hide)
+            .map(|(e, hide)| {
+                e.hidden = hide;
+                (e.handle, hide)
+            })
+            .collect()
     };
-    // diafano.exe ended while this was being hidden.
-    if undo {
-        unsafe {
-            let _ = service.ClearProperty(handle, index);
+    let service = &state.service.0;
+    for (handle, hide) in changes {
+        if opacity.is_none() {
+            opacity = property_index(service, handle, "Opacity");
+            if let (Some(index), Ok(mut looks)) = (opacity, state.looks.lock()) {
+                looks.opacity = Some(index);
+            }
+        }
+        let Some(index) = opacity else {
+            log::write("no Opacity property");
+            return;
+        };
+        let result = unsafe {
+            if hide {
+                let type_name = BSTR::from("Windows.Foundation.Double");
+                let zero = BSTR::from("0");
+                let mut value = 0;
+                let created = service.CreateInstance(type_name.as_ptr(), zero.as_ptr(), &mut value);
+                if created.is_ok() { service.SetProperty(handle, value, index) } else { created }
+            } else {
+                service.ClearProperty(handle, index)
+            }
+        };
+        if result.is_err() {
+            log::write(&format!("{} element {handle:x}: {}", if hide { "hiding" } else { "showing" }, result.message()));
         }
     }
 }
@@ -349,11 +460,11 @@ fn property_index(service: &IVisualTreeService2, handle: InstanceHandle, name: &
     }
 }
 
-/// The restore window for the current thread, made if needed. Restoring has to happen on the
-/// element's own UI thread, so the owner watcher posts a message to this window.
-fn restore_window(state: &Arc<State>, hidden: &mut Hidden) -> Option<usize> {
+/// The control window for the current thread, made if needed. XAML must be changed on the
+/// element's own UI thread, so diafano.exe and the owner watcher post messages to it.
+fn control_window(state: &Arc<State>, looks: &mut Looks) -> Option<usize> {
     let thread = unsafe { GetCurrentThreadId() };
-    if let Some(&(_, window)) = hidden.windows.iter().find(|w| w.0 == thread) {
+    if let Some(&(_, window)) = looks.windows.iter().find(|w| w.0 == thread) {
         return Some(window);
     }
     unsafe {
@@ -361,7 +472,7 @@ fn restore_window(state: &Arc<State>, hidden: &mut Hidden) -> Option<usize> {
         static REGISTER: Once = Once::new();
         REGISTER.call_once(|| {
             let class = WNDCLASSW {
-                lpfnWndProc: Some(restore_proc),
+                lpfnWndProc: Some(control_proc),
                 hInstance: instance,
                 lpszClassName: CLASS_NAME,
                 ..Default::default()
@@ -384,7 +495,7 @@ fn restore_window(state: &Arc<State>, hidden: &mut Hidden) -> Option<usize> {
             Some(param as *const c_void),
         ) {
             Ok(window) => {
-                hidden.windows.push((thread, window.0 as usize));
+                looks.windows.push((thread, window.0 as usize));
                 Some(window.0 as usize)
             }
             Err(e) => {
@@ -396,20 +507,31 @@ fn restore_window(state: &Arc<State>, hidden: &mut Hidden) -> Option<usize> {
     }
 }
 
-unsafe extern "system" fn restore_proc(
+unsafe extern "system" fn control_proc(
     window: HWND,
     message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
     unsafe {
+        let state = GetWindowLongPtrW(window, GWLP_USERDATA) as *const State;
         match message {
             WM_NCCREATE => {
                 let create = &*(lparam.0 as *const CREATESTRUCTW);
                 SetWindowLongPtrW(window, GWLP_USERDATA, create.lpCreateParams as isize);
             }
+            WM_SET_LOOK if !state.is_null() => {
+                let state = &*state;
+                let changed = match state.looks.lock() {
+                    Ok(mut looks) => looks.wanted.insert(wparam.0, lparam.0) != Some(lparam.0),
+                    Err(_) => false,
+                };
+                if changed {
+                    sync(state, window.0 as usize);
+                }
+                return LRESULT(0);
+            }
             WM_RESTORE => {
-                let state = GetWindowLongPtrW(window, GWLP_USERDATA) as *const State;
                 if !state.is_null() {
                     restore_here(&*state, window.0 as usize);
                 }
@@ -417,7 +539,6 @@ unsafe extern "system" fn restore_proc(
                 return LRESULT(0);
             }
             WM_NCDESTROY => {
-                let state = GetWindowLongPtrW(window, GWLP_USERDATA) as *const State;
                 if !state.is_null() {
                     SetWindowLongPtrW(window, GWLP_USERDATA, 0);
                     drop(Arc::from_raw(state));
@@ -431,18 +552,20 @@ unsafe extern "system" fn restore_proc(
 
 /// Puts back every element hidden on this window's thread.
 fn restore_here(state: &State, window: usize) {
-    let mine: Vec<_> = match state.hidden.lock() {
-        Ok(mut hidden) => {
-            let (mine, rest) = hidden.elements.drain(..).partition(|e| e.2 == window);
-            hidden.elements = rest;
-            mine
+    let (mine, opacity): (Vec<Element>, Option<u32>) = match state.looks.lock() {
+        Ok(mut looks) => {
+            let (mine, rest) = looks.elements.drain(..).partition(|e| e.window == window);
+            looks.elements = rest;
+            (mine, looks.opacity)
         }
         Err(_) => return,
     };
-    log::write(&format!("restoring {} element(s)", mine.len()));
-    for (handle, index, _) in mine {
+    let Some(index) = opacity else { return };
+    let hidden: Vec<_> = mine.iter().filter(|e| e.hidden).collect();
+    log::write(&format!("restoring {} element(s)", hidden.len()));
+    for element in hidden {
         unsafe {
-            let _ = state.service.0.ClearProperty(handle, index);
+            let _ = state.service.0.ClearProperty(element.handle, index);
         }
     }
 }
@@ -456,10 +579,10 @@ fn watch_owner(state: Arc<State>, owner: u32) {
         }
     }
 
-    let windows = match state.hidden.lock() {
-        Ok(mut hidden) => {
-            hidden.done = true;
-            std::mem::take(&mut hidden.windows)
+    let windows = match state.looks.lock() {
+        Ok(mut looks) => {
+            looks.done = true;
+            std::mem::take(&mut looks.windows)
         }
         Err(_) => return,
     };

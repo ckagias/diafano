@@ -155,3 +155,11 @@ pub unsafe trait IXamlDiagnostics: IUnknown {
     pub fn RegisterInstance(&self, inspectable: *mut c_void, instance: *mut InstanceHandle) -> HRESULT;
     pub fn GetInitializationData(&self, data: *mut BSTR) -> HRESULT;
 }
+
+/// From `windows.ui.xaml.hosting.desktopwindowxamlsource.h`: gives the window a XAML island
+/// (here, a taskbar) is drawn in.
+#[interface("3cbcf1bf-2f76-4e9c-96ab-e84b37972554")]
+pub unsafe trait IDesktopWindowXamlSourceNative: IUnknown {
+    pub fn AttachToWindow(&self, parent: windows::Win32::Foundation::HWND) -> HRESULT;
+    pub fn get_WindowHandle(&self, window: *mut windows::Win32::Foundation::HWND) -> HRESULT;
+}
