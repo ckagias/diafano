@@ -2,12 +2,14 @@
 
 use std::path::PathBuf;
 
-use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_NOT_FOUND};
+use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_NOT_FOUND, LPARAM, WPARAM};
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId};
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowExW, FindWindowW, GetWindowThreadProcessId, HWND_MESSAGE, PostMessageW, WM_APP,
+};
 use windows::core::{GUID, HRESULT, HSTRING, PCWSTR, s, w};
 
 /// Must match `CLSID_TAP` in the tap.
@@ -28,6 +30,13 @@ pub fn explorer_pid() -> Option<u32> {
 /// Injects the tap into the explorer.exe that owns the taskbar. Blocks for up to ~30 s while
 /// the taskbar is still starting up, so call it off the UI thread.
 pub fn inject() -> Result<(), String> {
+    // A tap already in this explorer (from an earlier run) is taken over, not loaded again:
+    // a second XAML diagnostics connection can crash explorer.
+    if let Some(pid) = explorer_pid()
+        && take_over(pid)
+    {
+        return Ok(());
+    }
     let dll = prepare_dll()?;
     let dll = HSTRING::from(dll.as_os_str());
     let owner = HSTRING::from(unsafe { GetCurrentProcessId() }.to_string());
@@ -64,6 +73,26 @@ pub fn inject() -> Result<(), String> {
             return Err(format!("InitializeXamlDiagnosticsEx failed: {}", result.message()));
         }
     }
+}
+
+/// Must match the tap.
+const WM_HELLO: u32 = WM_APP + 4;
+
+/// Tells a tap already running in explorer `pid` that this process is its owner now.
+fn take_over(pid: u32) -> bool {
+    unsafe {
+        let mut after = None;
+        while let Ok(window) = FindWindowExW(Some(HWND_MESSAGE), after, w!("DiafanoTap2"), PCWSTR::null()) {
+            let mut owner = 0;
+            GetWindowThreadProcessId(window, Some(&mut owner));
+            if owner == pid {
+                let me = GetCurrentProcessId() as usize;
+                return PostMessageW(Some(window), WM_HELLO, WPARAM(me), LPARAM(0)).is_ok();
+            }
+            after = Some(window);
+        }
+    }
+    false
 }
 
 /// Copies the tap next to the exe into `%LOCALAPPDATA%\Diafano`, named after its contents.

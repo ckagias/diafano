@@ -3,11 +3,12 @@
 //! It watches the taskbar's XAML tree for the `BackgroundFill` and `BackgroundStroke` (the
 //! line) rectangles inside each `Taskbar.TaskbarFrame`, and shows or hides them per taskbar as
 //! diafano.exe asks, so the window's accent (set by diafano.exe) shows through. When the
-//! diafano.exe process that injected it ends, for any reason (quit, crash, killed), it puts
+//! diafano.exe process it follows ends, for any reason (quit, crash, killed), it puts
 //! everything back.
 //!
 //! diafano.exe talks to it by posting `WM_SET_LOOK` to every message-only window of class
-//! `DiafanoTap`: there is one per explorer UI thread that holds a taskbar.
+//! `DiafanoTap2`: there is one per explorer UI thread that holds a taskbar. The tap stays
+//! connected for explorer's whole life; a later diafano.exe takes it over with `WM_HELLO`.
 //!
 //! This code runs inside explorer.exe: it must never panic.
 
@@ -34,7 +35,7 @@ use windows::Win32::System::Threading::{
     GetCurrentThreadId, INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, GA_ROOT, GWLP_USERDATA,
+    CREATESTRUCTW, CreateWindowExW, DefWindowProcW, GA_ROOT, GWLP_USERDATA,
     GetAncestor, GetWindowLongPtrW, HWND_MESSAGE, PostMessageW, RegisterClassW, SetWindowLongPtrW, WM_APP,
     WM_NCCREATE, WM_NCDESTROY, WNDCLASSW, WINDOW_EX_STYLE, WINDOW_STYLE,
 };
@@ -46,12 +47,19 @@ use xaml::*;
 pub const CLSID_TAP: GUID = GUID::from_u128(0x0706b608_1ca5_4cff_aa96_142cb2e8d0c5);
 
 const WM_RESTORE: u32 = WM_APP + 1;
+/// Posted to itself: handle the background rectangles found since the last one.
+const WM_PROCESS: u32 = WM_APP + 3;
 /// wparam: the taskbar window (0 for taskbars whose window is not known); lparam: `SHOW_*`.
 /// Must match the app.
 const WM_SET_LOOK: u32 = WM_APP + 2;
 const SHOW_FILL: isize = 1;
 const SHOW_LINE: isize = 2;
-const CLASS_NAME: PCWSTR = w!("DiafanoTap");
+/// Posted by a new diafano.exe, with its process id as wparam: it takes over as the owner.
+/// Must match the app. A second XAML diagnostics connection to the same explorer can crash
+/// it (seen after Task View had been open), so the tap connects once and stays.
+const WM_HELLO: u32 = WM_APP + 4;
+/// Versioned: an app that speaks another version injects its own tap instead.
+const CLASS_NAME: PCWSTR = w!("DiafanoTap2");
 
 /// Holds a COM pointer that is only used in ways XAML diagnostics allows across threads.
 struct Shared<T>(T);
@@ -136,7 +144,7 @@ impl IObjectWithSite_Impl for Tap_Impl {
             diagnostics: Shared(diagnostics),
             callback: Mutex::new(None),
             tree: Mutex::new(Tree::default()),
-            looks: Mutex::new(Looks::default()),
+            looks: Mutex::new(Looks { owner: Some(owner), ..Looks::default() }),
         });
         let callback: IVisualTreeServiceCallback2 = Watcher { state: state.clone() }.into();
         if let Ok(mut slot) = state.callback.lock() {
@@ -207,6 +215,8 @@ struct Tree {
     candidates: Vec<(InstanceHandle, Part)>,
     /// XAML root (a DesktopWindowXamlSource) -> its taskbar window, once looked up.
     roots: HashMap<InstanceHandle, usize>,
+    /// A `WM_PROCESS` is on its way.
+    posted: bool,
 }
 
 enum Ancestry {
@@ -251,8 +261,8 @@ impl Tree {
 
 #[derive(Default)]
 struct Looks {
-    /// Set once the owner process has ended: nothing changes after that.
-    done: bool,
+    /// The diafano.exe this follows. With none, everything shows as Windows draws it.
+    owner: Option<u32>,
     elements: Vec<Element>,
     /// One control window per UI thread: (thread id, window).
     windows: Vec<(u32, usize)>,
@@ -272,6 +282,9 @@ struct Element {
 
 impl Looks {
     fn shows(&self, taskbar: usize, part: Part) -> bool {
+        if self.owner.is_none() {
+            return true;
+        }
         let wanted = self.wanted.get(&taskbar).or(self.wanted.get(&0)).copied().unwrap_or(0);
         wanted & part.flag() != 0
     }
@@ -305,7 +318,10 @@ impl IVisualTreeServiceCallback_Impl for Watcher_Impl {
             return S_OK;
         }
 
-        let ready = {
+        // Calling back into XAML from here, while it is building a tree, can make it fail
+        // fast and take explorer down. So this only records what it saw, and the work is
+        // posted to the control window on this same thread, to run once XAML is done.
+        let post = {
             let Ok(mut tree) = state.tree.lock() else { return S_OK };
             let kind = if wide_eq(element.Type, "Taskbar.TaskbarFrame") { Kind::Frame } else { Kind::Other };
             tree.nodes.insert(element.Handle, (relation.Parent, kind));
@@ -316,11 +332,24 @@ impl IVisualTreeServiceCallback_Impl for Watcher_Impl {
                     tree.candidates.push((element.Handle, Part::Line));
                 }
             }
-            if tree.candidates.is_empty() { Vec::new() } else { tree.take_ready() }
+            let post = !tree.candidates.is_empty() && !tree.posted;
+            tree.posted |= post;
+            post
         };
-        for (handle, part, root) in ready {
-            let taskbar = taskbar_of(state, root);
-            track(state, handle, part, taskbar);
+        if post {
+            let window = state.looks.lock().ok().and_then(|mut looks| {
+                control_window(state, &mut looks)
+            });
+            match window {
+                Some(window) => unsafe {
+                    let _ = PostMessageW(Some(HWND(window as *mut c_void)), WM_PROCESS, WPARAM(0), LPARAM(0));
+                },
+                None => {
+                    if let Ok(mut tree) = state.tree.lock() {
+                        tree.posted = false;
+                    }
+                }
+            }
         }
         S_OK
     }
@@ -363,7 +392,7 @@ fn taskbar_of(state: &State, root: InstanceHandle) -> usize {
 fn track(state: &Arc<State>, handle: InstanceHandle, part: Part, taskbar: usize) {
     let window = {
         let Ok(mut looks) = state.looks.lock() else { return };
-        if looks.done || looks.elements.iter().any(|e| e.handle == handle) {
+        if looks.elements.iter().any(|e| e.handle == handle) {
             return;
         }
         let Some(window) = control_window(state, &mut looks) else {
@@ -385,9 +414,6 @@ fn sync(state: &State, window: usize) {
     };
     let changes: Vec<(InstanceHandle, bool)> = {
         let Ok(mut looks) = state.looks.lock() else { return };
-        if looks.done {
-            return;
-        }
         let wanted: Vec<bool> = looks.elements.iter().map(|e| !looks.shows(e.taskbar, e.part)).collect();
         looks
             .elements
@@ -520,6 +546,24 @@ unsafe extern "system" fn control_proc(
                 let create = &*(lparam.0 as *const CREATESTRUCTW);
                 SetWindowLongPtrW(window, GWLP_USERDATA, create.lpCreateParams as isize);
             }
+            WM_PROCESS if !state.is_null() => {
+                let state = &*state;
+                let ready = match state.tree.lock() {
+                    Ok(mut tree) => {
+                        tree.posted = false;
+                        tree.take_ready()
+                    }
+                    Err(_) => Vec::new(),
+                };
+                // track() needs the Arc; the window holds one, so take another for the call.
+                Arc::increment_strong_count(state);
+                let state = Arc::from_raw(state);
+                for (handle, part, root) in ready {
+                    let taskbar = taskbar_of(&state, root);
+                    track(&state, handle, part, taskbar);
+                }
+                return LRESULT(0);
+            }
             WM_SET_LOOK if !state.is_null() => {
                 let state = &*state;
                 let changed = match state.looks.lock() {
@@ -531,11 +575,20 @@ unsafe extern "system" fn control_proc(
                 }
                 return LRESULT(0);
             }
-            WM_RESTORE => {
-                if !state.is_null() {
-                    restore_here(&*state, window.0 as usize);
+            WM_RESTORE if !state.is_null() => {
+                restore_here(&*state, window.0 as usize);
+                return LRESULT(0);
+            }
+            WM_HELLO if !state.is_null() => {
+                let owner = wparam.0 as u32;
+                if let Ok(mut looks) = (*state).looks.lock() {
+                    looks.owner = Some(owner);
+                    looks.wanted.clear();
                 }
-                let _ = DestroyWindow(window);
+                log::write(&format!("new owner {owner}"));
+                Arc::increment_strong_count(state);
+                let state = Arc::from_raw(state);
+                std::thread::spawn(move || watch_owner(state, owner));
                 return LRESULT(0);
             }
             WM_NCDESTROY => {
@@ -552,25 +605,32 @@ unsafe extern "system" fn control_proc(
 
 /// Puts back every element hidden on this window's thread.
 fn restore_here(state: &State, window: usize) {
-    let (mine, opacity): (Vec<Element>, Option<u32>) = match state.looks.lock() {
+    let (handles, opacity): (Vec<InstanceHandle>, Option<u32>) = match state.looks.lock() {
         Ok(mut looks) => {
-            let (mine, rest) = looks.elements.drain(..).partition(|e| e.window == window);
-            looks.elements = rest;
-            (mine, looks.opacity)
+            let handles = looks
+                .elements
+                .iter_mut()
+                .filter(|e| e.window == window && e.hidden)
+                .map(|e| {
+                    e.hidden = false;
+                    e.handle
+                })
+                .collect();
+            (handles, looks.opacity)
         }
         Err(_) => return,
     };
     let Some(index) = opacity else { return };
-    let hidden: Vec<_> = mine.iter().filter(|e| e.hidden).collect();
-    log::write(&format!("restoring {} element(s)", hidden.len()));
-    for element in hidden {
+    log::write(&format!("restoring {} element(s)", handles.len()));
+    for handle in handles {
         unsafe {
-            let _ = state.service.0.ClearProperty(element.handle, index);
+            let _ = state.service.0.ClearProperty(handle, index);
         }
     }
 }
 
-/// Waits for diafano.exe to end, then restores the taskbar.
+/// Waits for a diafano.exe to end, then restores the taskbar, unless another one has taken
+/// over in the meantime. The tap stays connected, ready for the next one.
 fn watch_owner(state: Arc<State>, owner: u32) {
     unsafe {
         if let Ok(process) = OpenProcess(PROCESS_SYNCHRONIZE, false, owner) {
@@ -580,22 +640,16 @@ fn watch_owner(state: Arc<State>, owner: u32) {
     }
 
     let windows = match state.looks.lock() {
-        Ok(mut looks) => {
-            looks.done = true;
-            std::mem::take(&mut looks.windows)
+        Ok(mut looks) if looks.owner == Some(owner) => {
+            looks.owner = None;
+            looks.wanted.clear();
+            looks.windows.clone()
         }
-        Err(_) => return,
+        _ => return,
     };
     for (_, window) in windows {
         unsafe {
             let _ = PostMessageW(Some(HWND(window as *mut c_void)), WM_RESTORE, WPARAM(0), LPARAM(0));
-        }
-    }
-
-    let callback = state.callback.lock().ok().and_then(|mut c| c.take());
-    if let Some(callback) = callback {
-        unsafe {
-            let _ = state.service.0.UnadviseVisualTreeChange(callback.0.as_raw());
         }
     }
 }

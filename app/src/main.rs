@@ -18,6 +18,7 @@ use std::time::SystemTime;
 use windows::Win32::Foundation::{
     COLORREF, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
@@ -98,6 +99,8 @@ fn main() {
         if GetLastError() == ERROR_ALREADY_EXISTS {
             return;
         }
+        // For IAppVisibility (is Start open?).
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
 
         let module = GetModuleHandleW(None).unwrap_or_default();
         let class = WNDCLASSW {

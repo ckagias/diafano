@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, GetClassNameW, HWND_MESSAGE, PostMessageW, WM_APP,
+    FindWindowExW, FindWindowW, GetClassNameW, HWND_MESSAGE, PostMessageW, WM_APP,
 };
 use windows::core::{BOOL, PCWSTR, s, w};
 
@@ -83,7 +83,7 @@ const SHOW_LINE: isize = 2;
 fn tell_tap(taskbar: HWND, show: isize) {
     unsafe {
         let mut after = None;
-        while let Ok(window) = FindWindowExW(Some(HWND_MESSAGE), after, w!("DiafanoTap"), PCWSTR::null()) {
+        while let Ok(window) = FindWindowExW(Some(HWND_MESSAGE), after, w!("DiafanoTap2"), PCWSTR::null()) {
             let _ = PostMessageW(Some(window), WM_SET_LOOK, WPARAM(taskbar.0 as usize), LPARAM(show));
             // Taskbars the tap could not match to a window follow the main one.
             if is_main(taskbar) {
@@ -113,20 +113,19 @@ fn set_accent(window: HWND, policy: &AccentPolicy) {
     }
 }
 
-/// The main taskbar and the ones on other monitors.
+/// The main taskbar and the ones on other monitors. Found by class rather than with
+/// `EnumWindows`, which skips the main taskbar while Start or Search is open.
 pub fn taskbars() -> Vec<HWND> {
-    unsafe extern "system" fn each(window: HWND, list: LPARAM) -> BOOL {
-        let mut class = [0u16; 32];
-        let len = unsafe { GetClassNameW(window, &mut class) } as usize;
-        let class = String::from_utf16_lossy(&class[..len]);
-        if class == "Shell_TrayWnd" || class == "Shell_SecondaryTrayWnd" {
-            unsafe { (*(list.0 as *mut Vec<HWND>)).push(window) };
-        }
-        BOOL(1)
-    }
     let mut list = Vec::new();
     unsafe {
-        let _ = EnumWindows(Some(each), LPARAM(&mut list as *mut _ as isize));
+        if let Ok(main) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
+            list.push(main);
+        }
+        let mut after = None;
+        while let Ok(window) = FindWindowExW(None, after, w!("Shell_SecondaryTrayWnd"), PCWSTR::null()) {
+            list.push(window);
+            after = Some(window);
+        }
     }
     list
 }

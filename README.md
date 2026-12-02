@@ -21,6 +21,9 @@ Aero Peek button (Windows 10 only), and per-window rules.
 
 - On this PC (Windows build 26300), the classic `SetWindowCompositionAttribute` trick on
   `Shell_TrayWnd` does nothing. The taskbar's background is drawn by its own XAML.
+- Start and Search are both drawn by `SearchHost.exe` on this build, in windows titled
+  "Search"; `IAppVisibility::IsLauncherVisible` tells Start apart. While either is open,
+  `EnumWindows` does not list the main taskbar, so taskbars are found with `FindWindowEx`.
 - So, as TranslucentTB does today, Diafano has to run a small piece of code inside
   `explorer.exe` that changes the taskbar's XAML background (XAML diagnostics,
   `InitializeXamlDiagnosticsEx`).
@@ -37,9 +40,11 @@ Diafano has two parts:
 - **`diafano_tap.dll`** (`tap/`) is loaded into `explorer.exe` with `InitializeXamlDiagnosticsEx`.
   It finds the `BackgroundFill` and `BackgroundStroke` (line) rectangles inside each
   `Taskbar.TaskbarFrame`, matches them to their taskbar window, and sets their opacity to 0 or
-  back as `diafano.exe` asks (through messages to its `DiafanoTap` windows). It waits on the
+  back as `diafano.exe` asks (through messages to its `DiafanoTap2` windows). It waits on the
   `diafano.exe` process, and when that process ends (quit, crash or killed) it puts
-  everything back.
+  everything back. It then stays connected: the next `diafano.exe` takes it over instead of
+  loading it again, because a second XAML diagnostics connection can crash explorer (seen
+  after Task View had been open).
 
 Explorer keeps a loaded DLL locked until it restarts, so `diafano.exe` copies the DLL to
 `%LOCALAPPDATA%\Diafano\` under a name made from its contents and loads that copy.

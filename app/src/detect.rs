@@ -5,8 +5,10 @@ use std::collections::HashMap;
 
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
-use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromRect};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+use windows::Win32::UI::Shell::{AppVisibility, IAppVisibility};
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
@@ -42,10 +44,18 @@ impl Scene {
 
         let foreground = unsafe { GetForegroundWindow() };
         if !foreground.is_invalid() {
-            let monitor = unsafe { MonitorFromWindow(foreground, MONITOR_DEFAULTTONEAREST) };
+            let monitor = monitor_of(foreground);
             match process_name(foreground).as_deref() {
                 Some("StartMenuExperienceHost.exe") => scene.start = Some(monitor),
-                Some("SearchHost.exe") | Some("SearchApp.exe") => scene.search = Some(monitor),
+                // On recent builds Start is drawn by SearchHost too, in a window also titled
+                // "Search": only the launcher's visibility tells them apart.
+                Some("SearchHost.exe") | Some("SearchApp.exe") => {
+                    if launcher_visible() {
+                        scene.start = Some(monitor);
+                    } else {
+                        scene.search = Some(monitor);
+                    }
+                }
                 _ => {}
             }
             if class_name(foreground) == "XamlExplorerHostIslandWindow" && window_text(foreground) == "Task View" {
@@ -56,7 +66,7 @@ impl Scene {
         unsafe extern "system" fn each(window: HWND, scene: LPARAM) -> BOOL {
             let scene = unsafe { &mut *(scene.0 as *mut Scene) };
             if counts(window) {
-                let monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) };
+                let monitor = monitor_of(window);
                 let entry = scene.monitors.entry(monitor.0 as isize).or_default();
                 entry.0 = true;
                 entry.1 |= unsafe { IsZoomed(window) }.as_bool();
@@ -72,7 +82,7 @@ impl Scene {
     /// The state that decides a taskbar's look, skipping states that are turned off.
     /// The order follows TranslucentTB's.
     pub fn state_for(&self, taskbar: HWND, settings: &Settings) -> State {
-        let monitor = unsafe { MonitorFromWindow(taskbar, MONITOR_DEFAULTTONEAREST) };
+        let monitor = monitor_of(taskbar);
         let (visible, maximised) = self.monitors.get(&(monitor.0 as isize)).copied().unwrap_or_default();
         let candidates = [
             (State::StartOpened, self.start == Some(monitor)),
@@ -120,6 +130,27 @@ fn counts(window: HWND) -> bool {
         class_name(window).as_str(),
         "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Progman" | "WorkerW" | "Diafano"
     )
+}
+
+/// The monitor a window is mostly on, from its rectangle. (`MonitorFromWindow` gave
+/// different answers for Search's window and the taskbar under it.)
+fn monitor_of(window: HWND) -> HMONITOR {
+    let mut rect = RECT::default();
+    unsafe {
+        let _ = GetWindowRect(window, &mut rect);
+        MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST)
+    }
+}
+
+/// Whether Start is open, as `IAppVisibility` reports it.
+fn launcher_visible() -> bool {
+    thread_local! {
+        static VISIBILITY: Option<IAppVisibility> =
+            unsafe { CoCreateInstance(&AppVisibility, None, CLSCTX_INPROC_SERVER).ok() };
+    }
+    VISIBILITY.with(|v| {
+        v.as_ref().is_some_and(|v| unsafe { v.IsLauncherVisible() }.is_ok_and(|b| b.as_bool()))
+    })
 }
 
 fn battery_saver() -> bool {
